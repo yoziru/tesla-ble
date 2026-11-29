@@ -6,6 +6,7 @@
 openspec
 build/
 build-pr-full/
+build4/
 test.md
 test.py
 .DS_Store

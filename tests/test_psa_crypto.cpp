@@ -160,14 +160,15 @@ TEST_F(PsaCryptoTest, PemStorageMatchesLegacyFormat) {
   size_t pem_out_length = 0;
   ASSERT_EQ(crypto.get_private_key(pem_out, sizeof(pem_out), &pem_out_length), TeslaBLE_Status_E_OK);
 
-  mbedtls_pk_context legacy;
-  mbedtls_pk_init(&legacy);
-  ASSERT_EQ(legacy_pk_parse(&legacy, reinterpret_cast<const uint8_t *>(pem), std::strlen(pem) + 1), 0);
-  uint8_t legacy_pem[512];
-  ASSERT_EQ(mbedtls_pk_write_key_pem(&legacy, legacy_pem, sizeof(legacy_pem)), 0);
-  mbedtls_pk_free(&legacy);
-
-  EXPECT_STREQ(reinterpret_cast<char *>(pem_out), reinterpret_cast<char *>(legacy_pem));
+  // Fixed answer: what mbedtls_pk_write_key_pem() in Mbed TLS 3.6 writes for
+  // this key (note the newline after the footer).
+  const char *legacy_pem = "-----BEGIN EC PRIVATE KEY-----\n"
+                           "MHcCAQEEICU4zcKal8GcHpmmN9bPT4yXDBGLVu3h5jI+bRYsSzDboAoGCCqGSM49\n"
+                           "AwEHoUQDQgAEsra8aMLaBmXOZWgVWUmWxiOU7di+qQX+eBp1T+aoRacUMwkC8iXp\n"
+                           "Jp1GbgWzSZgf2p2FzCPG+0RKpztikQXcbg==\n"
+                           "-----END EC PRIVATE KEY-----\n";
+  EXPECT_STREQ(reinterpret_cast<char *>(pem_out), legacy_pem);
+  EXPECT_EQ(pem_out_length, std::strlen(legacy_pem) + 1);
 
   uint8_t public_key[65];
   size_t public_key_length = sizeof(public_key);

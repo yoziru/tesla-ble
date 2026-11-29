@@ -413,6 +413,10 @@ TeslaBLE_Status_E CryptoUtils::aes_gcm_encrypt(const uint8_t *key, const uint8_t
     return TeslaBLE_Status_E_ERROR_INTERNAL;
   }
 
+  // PSA's one-shot AEAD writes ciphertext || tag into a single buffer.
+  // Allocate it before importing the key, so a failed allocation can't leak the key.
+  std::vector<uint8_t> sealed(input_length + GCM_TAG_BYTES);
+
   psa_key_id_t key_id = PSA_KEY_ID_NULL;
   psa_status_t result = import_gcm_key(key, PSA_KEY_USAGE_ENCRYPT, &key_id);
   if (result != PSA_SUCCESS) {
@@ -420,8 +424,6 @@ TeslaBLE_Status_E CryptoUtils::aes_gcm_encrypt(const uint8_t *key, const uint8_t
     return TeslaBLE_Status_E_ERROR_ENCRYPT;
   }
 
-  // PSA's one-shot AEAD writes ciphertext || tag into a single buffer.
-  std::vector<uint8_t> sealed(input_length + GCM_TAG_BYTES);
   size_t sealed_length = 0;
   result = psa_aead_encrypt(key_id, GCM_ALG, nonce, GCM_NONCE_BYTES, additional_data, additional_data_length, input,
                             input_length, sealed.data(), sealed.size(), &sealed_length);
@@ -451,18 +453,19 @@ TeslaBLE_Status_E CryptoUtils::aes_gcm_decrypt(const uint8_t *key, const uint8_t
     return TeslaBLE_Status_E_ERROR_INTERNAL;
   }
 
+  // Allocate before importing the key, so a failed allocation can't leak the key.
+  std::vector<uint8_t> sealed(input_length + GCM_TAG_BYTES);
+  if (input_length > 0) {
+    std::memcpy(sealed.data(), input, input_length);
+  }
+  std::memcpy(sealed.data() + input_length, tag, GCM_TAG_BYTES);
+
   psa_key_id_t key_id = PSA_KEY_ID_NULL;
   psa_status_t result = import_gcm_key(key, PSA_KEY_USAGE_DECRYPT, &key_id);
   if (result != PSA_SUCCESS) {
     LOG_ERROR("GCM key import failed: %d", static_cast<int>(result));
     return TeslaBLE_Status_E_ERROR_DECRYPT;
   }
-
-  std::vector<uint8_t> sealed(input_length + GCM_TAG_BYTES);
-  if (input_length > 0) {
-    std::memcpy(sealed.data(), input, input_length);
-  }
-  std::memcpy(sealed.data() + input_length, tag, GCM_TAG_BYTES);
 
   size_t plain_length = 0;
   result = psa_aead_decrypt(key_id, GCM_ALG, nonce, GCM_NONCE_BYTES, additional_data, additional_data_length,

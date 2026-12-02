@@ -944,6 +944,7 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
                                      ? msg.from_destination.sub_destination.domain
                                      : UniversalMessage_Domain_DOMAIN_BROADCAST);
   auto cmd = peek_command_();
+  bool authenticated = false;
   const bool legacy_pairing = cmd && cmd->kind == Command::Kind::PAIRING && !request_.active &&
                               domain == UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY && msg.request_uuid.size == 0;
   const bool matches_request = context == &request_ || legacy_pairing;
@@ -993,6 +994,7 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
     plaintext.size = length;
     msg.payload.protobuf_message_as_bytes = plaintext;
     msg.which_sub_sigData = 0;
+    authenticated = true;
   }
   if (matches_request && msg.has_signedMessageStatus) {
     bool has_session_error = false;
@@ -1018,7 +1020,7 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
       msg.from_destination.which_sub_destination == UniversalMessage_Destination_domain_tag) {
     switch (domain) {
       case UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY:
-        handle_vcsec_message_(msg, context, matches_request);
+        handle_vcsec_message_(msg, context, matches_request, authenticated);
         break;
       case UniversalMessage_Domain_DOMAIN_INFOTAINMENT:
         if (context || msg.request_uuid.size == 0) {
@@ -1122,7 +1124,7 @@ bool TeslaBLE::Vehicle::handle_session_info_message_(const UniversalMessage_Rout
 }
 
 void TeslaBLE::Vehicle::handle_vcsec_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context,
-                                              bool matches_request) {
+                                              bool matches_request, bool authenticated) {
   const auto generation = connection_generation_;
   LOG_DEBUG("Processing VCSEC message");
   if (msg.which_payload != UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag) {
@@ -1204,6 +1206,19 @@ void TeslaBLE::Vehicle::handle_vcsec_message_(const UniversalMessage_RoutableMes
       LOG_ERROR("VCSEC Nominal Error: %s", generic_error_to_string(vcsec_msg.sub_message.nominalError.genericError));
       if (auto cmd = peek_command_(); cmd && matches_request) {
         mark_command_failed_(cmd, CommandError::authentication_failed("VCSEC"));
+      }
+      break;
+    case 0:
+      // The vehicle acknowledges RKE and closure actions with an empty
+      // FromVCSECMessage. Without a commandStatus there is nothing left to wait
+      // for; resending would execute the action again.
+      if (auto cmd = peek_command_();
+          cmd && matches_request && authenticated && cmd->awaiting_response() &&
+          cmd->domain == UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY && cmd->kind == Command::Kind::NORMAL &&
+          cmd->refresh == Refresh::VCSEC &&
+          (!msg.has_signedMessageStatus ||
+           msg.signedMessageStatus.operation_status == UniversalMessage_OperationStatus_E_OPERATIONSTATUS_OK)) {
+        mark_command_completed_(cmd);
       }
       break;
     default:

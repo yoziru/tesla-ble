@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A `RESPONSE_MTU_EXCEEDED` reply from the car now fails the in-flight command
+  once, with a permanent, may-have-succeeded error, instead of resending the
+  same request up to five times.
+
 ## 6.4.0
 
 ### Added

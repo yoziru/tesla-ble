@@ -76,6 +76,12 @@ class CommandError {
                                           Outcome::MAY_HAVE_SUCCEEDED);
   }
 
+  // The car got the request but could not fit its reply in the MTU; resending gets the same fault.
+  static std::unique_ptr<CommandError> response_too_large(const std::string &domain) {
+    return std::make_unique<CommandError>(domain + " response exceeded the Bluetooth MTU", Severity::PERMANENT,
+                                          Outcome::MAY_HAVE_SUCCEEDED);
+  }
+
   static std::unique_ptr<CommandError> key_not_paired(const std::string &domain) {
     auto error = std::make_unique<CommandError>(domain + " key not on whitelist - pairing required",
                                                 Severity::PERMANENT, Outcome::DEFINITELY_FAILED);

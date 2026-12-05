@@ -156,10 +156,11 @@ else()
         GIT_TAG 0.4.9.1
         GIT_SHALLOW TRUE
     )
+    set(TESLABLE_MBEDTLS_TAG "mbedtls-3.6.6-idf" CACHE STRING "Espressif Mbed TLS fork tag for standalone builds")
     FetchContent_Declare(
         mbedtls
         GIT_REPOSITORY https://github.com/espressif/mbedtls.git
-        GIT_TAG mbedtls-3.6.6-idf
+        GIT_TAG ${TESLABLE_MBEDTLS_TAG}
         GIT_SHALLOW TRUE
     )
     FetchContent_MakeAvailable(nanopb mbedtls)

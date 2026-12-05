@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+Crypto now goes through the PSA Crypto API, so the library builds on Mbed TLS
+3.6 (ESP-IDF 5.3+) and Mbed TLS 4.x (ESP-IDF 6). Saved private keys keep the
+same PEM format, so upgrading or downgrading keeps pairing.
+
+### Breaking changes
+
+- Removed `CryptoContext::get_private_key_context()`, `get_ecdh_context()` and
+  `get_drbg_context()`.
+- `CryptoUtils::generate_random_bytes()` no longer takes a
+  `mbedtls_ctr_drbg_context *`; it uses the PSA random generator.
+- Needs ESP-IDF 5.3 or later (Mbed TLS 3.6).
+
+### Notes
+
+- PSA keys are shared by the whole process. Without Mbed TLS threading
+  (`MBEDTLS_THREADING_C`), don't call the library from more than one thread at
+  once. See "Dependencies" in the README.
+- `get_vin_advertisement_name()` returns an empty string if PSA Crypto fails to
+  initialise.
+
 ## 6.5.0
 
 ### Added

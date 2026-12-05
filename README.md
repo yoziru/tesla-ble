@@ -294,8 +294,11 @@ This architecture provides a clean, maintainable approach to command lifecycle m
 ### Dependencies
 
 - [nanopb](https://github.com/nanopb/nanopb)
-- [mbedtls 3.x](https://github.com/Mbed-TLS/mbedtls)
-  - NOTE: ESP-IDF <=4.4 includes [mbedtls 2.x](https://github.com/espressif/mbedtls/wiki#mbed-tls-support-in-esp-idf), and is not compatible with this library. You will need to use at least ESP-IDF 5.0.
+- [mbedtls 3.6 or 4.x](https://github.com/Mbed-TLS/mbedtls) (PSA Crypto API)
+  - NOTE: ESP-IDF 5.3 is the first release with Mbed TLS 3.6; older ESP-IDF releases are not compatible with this library.
+  - The library calls `psa_crypto_init()` itself. If that fails, crypto calls return an error and `get_vin_advertisement_name()` returns an empty string.
+  - Threads: PSA keys are shared by the whole process. If Mbed TLS is built without `MBEDTLS_THREADING_C`, don't call the library from more than one thread at once. Threading is off by default in the standalone CMake build and in ESP-IDF 5.x, and on by default in ESP-IDF 6.x (`CONFIG_MBEDTLS_THREADING_C`).
+  - Key slots: if `MBEDTLS_PSA_KEY_STORE_DYNAMIC` is off (it is on by default), PSA holds at most `MBEDTLS_PSA_KEY_SLOT_COUNT` keys (32 by default). Each `CryptoContext` with a private key uses one, and some calls use one more while they run.
 
 ## Features
 

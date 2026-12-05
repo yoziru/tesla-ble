@@ -3211,12 +3211,143 @@ TEST_F(VehicleTest, VcsecPollCallbackReportsCompletion) {
   EXPECT_EQ(vehicle_->pending_command_count(), 0U);
 }
 
+namespace {
+
+void complete_infotainment_handshake(Vehicle &vehicle, MockBleAdapter &ble) {
+  auto writes = ble.get_written_data();
+  size_t vcsec_uuid_length = 0;
+  auto vcsec_uuid = extract_request_uuid(writes.front(), &vcsec_uuid_length);
+  vehicle.on_rx_data(make_vcsec_session_info_with_valid_hmac(vcsec_uuid.data(), vcsec_uuid_length));
+  vehicle.loop();
+  writes = ble.get_written_data();
+  size_t info_uuid_length = 0;
+  auto info_uuid = extract_request_uuid(writes.back(), &info_uuid_length);
+  vehicle.on_rx_data(make_infotainment_session_info_with_valid_hmac(info_uuid.data(), info_uuid_length));
+  vehicle.loop();  // session in: READY
+  vehicle.loop();  // request sent
+}
+
+std::vector<uint8_t> make_signed_status_fault(UniversalMessage_MessageFault_E fault) {
+  UniversalMessage_RoutableMessage message = UniversalMessage_RoutableMessage_init_default;
+  message.has_signedMessageStatus = true;
+  message.signedMessageStatus.operation_status = UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR;
+  message.signedMessageStatus.signed_message_fault = fault;
+  return frame_universal_message(message);
+}
+
+}  // namespace
+
+TEST_F(VehicleTest, ResponseTooLargeFaultFailsCommandWithoutIdenticalResend) {
+  vehicle_->set_connected(true);
+  vehicle_->set_sleep_state(TeslaBLE::SleepState::AWAKE);
+  std::unique_ptr<CommandError> error;
+  int completions = 0;
+  vehicle_->send_command_result(
+      UniversalMessage_Domain_DOMAIN_INFOTAINMENT, "Drive State Poll",
+      [](Client *client, uint8_t *buff, size_t *len) {
+        return client->build_car_server_get_vehicle_data_message(buff, len, CarServer_GetVehicleData_getDriveState_tag);
+      },
+      [&](TeslaBLE::OperationResult result) {
+        ++completions;
+        error = result.release_error();
+      });
+  vehicle_->loop();
+  complete_infotainment_handshake(*vehicle_, *mock_ble_);
+
+  auto &command_queue = vehicle_->get_command_queue_for_testing();
+  ASSERT_FALSE(command_queue.empty());
+  auto command = command_queue.front();
+  ASSERT_EQ(command->state, CommandState::WAITING_FOR_RESPONSE);
+  const size_t writes_before_fault = mock_ble_->get_written_data().size();
+
+  // The car's fault carries no request UUID (as in the field logs).
+  vehicle_->on_rx_data(
+      make_signed_status_fault(UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED));
+  vehicle_->loop();
+
+  EXPECT_EQ(completions, 1) << "The fault answers the request; the command must fail at the fault";
+  EXPECT_NE(error, nullptr) << "the fault must fail the command";
+  if (error) {
+    EXPECT_NE(error->message().find("MTU"), std::string::npos) << error->message();
+    EXPECT_TRUE(error->may_have_succeeded()) << "The car received the request and may have acted on it";
+  }
+  EXPECT_TRUE(command_queue.empty());
+
+  // Field behaviour: the identical request went out again on every timeout.
+  for (int i = 0; i < 6; ++i) {
+    command->last_tx_at = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+    vehicle_->loop();
+    command->next_retry_time = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    vehicle_->loop();
+  }
+  EXPECT_EQ(mock_ble_->get_written_data().size(), writes_before_fault) << "No resend after the fault";
+  EXPECT_EQ(completions, 1);
+}
+
+TEST_F(VehicleTest, ResponseTooLargeFaultEchoingRequestUuidFailsWithMtuError) {
+  vehicle_->set_connected(true);
+  vehicle_->set_sleep_state(TeslaBLE::SleepState::AWAKE);
+  std::unique_ptr<CommandError> error;
+  int completions = 0;
+  vehicle_->send_command_result(
+      UniversalMessage_Domain_DOMAIN_INFOTAINMENT, "Drive State Poll",
+      [](Client *client, uint8_t *buff, size_t *len) {
+        return client->build_car_server_get_vehicle_data_message(buff, len, CarServer_GetVehicleData_getDriveState_tag);
+      },
+      [&](TeslaBLE::OperationResult result) {
+        ++completions;
+        error = result.release_error();
+      });
+  vehicle_->loop();
+  complete_infotainment_handshake(*vehicle_, *mock_ble_);
+
+  size_t length = 0;
+  auto uuid = extract_request_uuid(mock_ble_->get_written_data().back(), &length);
+  auto fault = with_request_uuid(
+      make_signed_status_fault(UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED), uuid);
+  vehicle_->on_rx_data(fault);
+  vehicle_->loop();
+
+  EXPECT_EQ(completions, 1);
+  ASSERT_NE(error, nullptr);
+  EXPECT_NE(error->message().find("MTU"), std::string::npos) << error->message();
+}
+
+TEST_F(VehicleTest, StaleMtuFaultAndUnattributedNonMtuFaultLeaveInFlightCommandAlone) {
+  vehicle_->set_connected(true);
+  vehicle_->set_sleep_state(TeslaBLE::SleepState::AWAKE);
+  int completions = 0;
+  vehicle_->send_command_result(
+      UniversalMessage_Domain_DOMAIN_INFOTAINMENT, "Drive State Poll",
+      [](Client *client, uint8_t *buff, size_t *len) {
+        return client->build_car_server_get_vehicle_data_message(buff, len, CarServer_GetVehicleData_getDriveState_tag);
+      },
+      [&](TeslaBLE::OperationResult) { ++completions; });
+  vehicle_->loop();
+  complete_infotainment_handshake(*vehicle_, *mock_ble_);
+
+  // A fault that names a different request must not fail the in-flight one.
+  std::array<pb_byte_t, 16> other_uuid{};
+  other_uuid.fill(0x5A);
+  auto stale = with_request_uuid(
+      make_signed_status_fault(UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED), other_uuid);
+  vehicle_->on_rx_data(stale);
+  vehicle_->loop();
+
+  // Non-MTU faults without a UUID stay dropped as before.
+  vehicle_->on_rx_data(make_signed_status_fault(UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_INVALID_COMMAND));
+  vehicle_->loop();
+
+  EXPECT_EQ(completions, 0);
+  EXPECT_FALSE(vehicle_->get_command_queue_for_testing().empty());
+}
 
 TEST_F(VehicleInternalTest, RecoveryChargeReportsRequireCurrentRequestCorrelation) {
   int reports = 0;
   std::string observed_uuid;
   vehicle_->set_correlated_charge_state_callback([&](const CarServer_ChargeState &, const std::string &uuid) {
-    ++reports; observed_uuid = uuid;
+    ++reports;
+    observed_uuid = uuid;
   });
   vehicle_->charge_state_poll(TeslaBLE::WakePolicy::WAKE_IF_NEEDED);
   vehicle_->loop();
@@ -3274,5 +3405,5 @@ TEST_F(VehicleInternalTest, RecoveryChargeReportsRequireCurrentRequestCorrelatio
   vehicle_->loop();
   vehicle_->on_rx_data(matching);
   vehicle_->loop();
-  EXPECT_EQ(reports, 1); // a completed request cannot renew recovery freshness
+  EXPECT_EQ(reports, 1);  // a completed request cannot renew recovery freshness
 }

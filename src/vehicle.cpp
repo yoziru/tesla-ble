@@ -903,13 +903,20 @@ TeslaBLE::Vehicle::RequestContext *TeslaBLE::Vehicle::response_context_(const Un
        msg.from_destination.sub_destination.domain != expected_domain)) {
     return nullptr;
   }
+  // The car does not echo the request UUID on an MTU fault; attribute it to the request in flight.
+  const bool unattributed_mtu_fault =
+      msg.request_uuid.size == 0 && msg.has_signedMessageStatus &&
+      msg.signedMessageStatus.operation_status == UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR &&
+      msg.signedMessageStatus.signed_message_fault ==
+          UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED;
   for (auto *context : {&request_, &wake_probe_}) {
     if (!context->active || context->domain != expected_domain ||
         std::chrono::steady_clock::now() - context->sent_at > COMMAND_TIMEOUT) {
       continue;
     }
-    const bool uuid_matches = msg.request_uuid.size == context->uuid.size() &&
-                              std::equal(context->uuid.begin(), context->uuid.end(), msg.request_uuid.bytes);
+    const bool uuid_matches =
+        unattributed_mtu_fault || (msg.request_uuid.size == context->uuid.size() &&
+                                   std::equal(context->uuid.begin(), context->uuid.end(), msg.request_uuid.bytes));
     if (msg.has_to_destination) {
       if (msg.to_destination.which_sub_destination != UniversalMessage_Destination_routing_address_tag) {
         continue;
@@ -1012,6 +1019,10 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
     }
   } else if (msg.has_signedMessageStatus &&
              msg.signedMessageStatus.operation_status == UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR) {
+    LOG_WARNING("Dropped unmatched signed message error %s: reply request_uuid=%s, in-flight request_uuid=%s",
+                message_fault_to_string(msg.signedMessageStatus.signed_message_fault),
+                msg.request_uuid.size ? format_hex(msg.request_uuid.bytes, msg.request_uuid.size).c_str() : "none",
+                request_.active ? format_hex(request_.uuid.data(), request_.uuid.size()).c_str() : "none");
     return;
   }
   if (msg.has_from_destination &&
@@ -1240,13 +1251,12 @@ void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_Routabl
       charging_power_ = charging_power_estimator_.update(vd.charge_state);
     }
     emit_if(vd.has_charge_state, charge_state_callback_, vd.charge_state);
-    if (generation == connection_generation_ && vd.has_charge_state && context && context->active
-        && context->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT
-        && msg.request_uuid.size == context->uuid.size()
-        && std::equal(context->uuid.begin(), context->uuid.end(), msg.request_uuid.bytes)
-        && correlated_charge_state_callback_) {
-      correlated_charge_state_callback_(vd.charge_state,
-          format_hex(context->uuid.data(), context->uuid.size()));
+    if (generation == connection_generation_ && vd.has_charge_state && context && context->active &&
+        context->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT &&
+        msg.request_uuid.size == context->uuid.size() &&
+        std::equal(context->uuid.begin(), context->uuid.end(), msg.request_uuid.bytes) &&
+        correlated_charge_state_callback_) {
+      correlated_charge_state_callback_(vd.charge_state, format_hex(context->uuid.data(), context->uuid.size()));
     }
     emit_if(vd.has_climate_state, climate_state_callback_, vd.climate_state);
     emit_if(vd.has_drive_state, drive_state_callback_, vd.drive_state);
@@ -2116,6 +2126,15 @@ void TeslaBLE::Vehicle::handle_signed_message_error_(const UniversalMessage_Rout
 
   auto fault = msg.signedMessageStatus.signed_message_fault;
   LOG_ERROR("Signed message error from %s: %s", domain_to_string(domain), message_fault_to_string(fault));
+
+  if (fault == UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED) {
+    // The car answered, so the session is fine; resending gets the same fault.
+    auto cmd = peek_command_();
+    if (cmd && (cmd->awaiting_response() || cmd->state == CommandState::AUTH_RESPONSE_WAITING)) {
+      mark_command_failed_(cmd, CommandError::response_too_large(domain_to_string(domain)));
+    }
+    return;
+  }
 
   auto *peer = client_->get_peer(domain);
   if (peer) {

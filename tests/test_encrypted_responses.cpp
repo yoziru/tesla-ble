@@ -431,6 +431,57 @@ TEST_F(EncryptedResponseTest, VcsecCommandCompletesWithDelayedEncryptedResponse)
   EXPECT_EQ(mock_ble_->get_written_data().size(), 1U);
 }
 
+TEST_F(EncryptedResponseTest, EmptyEncryptedVcsecResponseCompletesActions) {
+  uint32_t counter = 101;
+  for (int action = 0; action < 3; ++action) {
+    mock_ble_->clear_written_data();
+    int completions = 0;
+    OperationOutcome outcome = OperationOutcome::FAILED;
+    auto done = [&](TeslaBLE::OperationResult result) {
+      ++completions;
+      outcome = result.outcome();
+    };
+    if (action == 0) {
+      vehicle_->lock(done);
+    } else if (action == 1) {
+      vehicle_->unlock(done);
+    } else {
+      vehicle_->open_trunk(done);
+    }
+    vehicle_->loop();
+    vehicle_->loop();
+    ASSERT_EQ(mock_ble_->get_written_data().size(), 1U);
+    pb_byte_t payload[1] = {};
+    auto response = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY, counter++,
+                                            mock_ble_->get_written_data().front(), payload, 0);
+    ASSERT_FALSE(response.empty());
+    vehicle_->on_rx_data(response);
+    vehicle_->loop();
+    EXPECT_EQ(completions, 1);
+    EXPECT_EQ(outcome, OperationOutcome::SUCCESS);
+    // No resend once the retry interval has passed (the follow-up poll is due later).
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    vehicle_->loop();
+    EXPECT_EQ(mock_ble_->get_written_data().size(), 1U);
+    EXPECT_TRUE(vehicle_->get_command_queue_for_testing().empty());
+  }
+}
+
+TEST_F(EncryptedResponseTest, EmptyEncryptedVcsecResponseDoesNotCompletePoll) {
+  int completions = 0;
+  vehicle_->vcsec_poll(TeslaBLE::WakePolicy::WAKE_IF_NEEDED, [&](TeslaBLE::OperationResult) { ++completions; });
+  vehicle_->loop();
+  vehicle_->loop();
+  ASSERT_FALSE(mock_ble_->get_written_data().empty());
+  pb_byte_t payload[1] = {};
+  auto response = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY, 101,
+                                          mock_ble_->get_written_data().back(), payload, 0);
+  ASSERT_FALSE(response.empty());
+  vehicle_->on_rx_data(response);
+  vehicle_->loop();
+  EXPECT_EQ(completions, 0);
+}
+
 TEST_F(EncryptedResponseTest, ClientKeepsRequestHashPerDomain) {
   std::vector<pb_byte_t> vcsec_frame(UniversalMessage_RoutableMessage_size + 2);
   size_t vcsec_length = vcsec_frame.size();

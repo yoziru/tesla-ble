@@ -3342,13 +3342,11 @@ TEST_F(VehicleTest, StaleMtuFaultAndUnattributedNonMtuFaultLeaveInFlightCommandA
   EXPECT_FALSE(vehicle_->get_command_queue_for_testing().empty());
 }
 
-TEST_F(VehicleInternalTest, RecoveryChargeReportsRequireCurrentRequestCorrelation) {
+TEST_F(VehicleInternalTest, CorrelatedChargeReportsIgnoreUnauthenticatedReplies) {
   int reports = 0;
-  std::string observed_uuid;
-  vehicle_->set_correlated_charge_state_callback([&](const CarServer_ChargeState &, const std::string &uuid) {
-    ++reports;
-    observed_uuid = uuid;
-  });
+  int ordinary_reports = 0;
+  vehicle_->set_charge_state_callback([&](const CarServer_ChargeState &) { ++ordinary_reports; });
+  vehicle_->set_correlated_charge_state_callback([&](const CarServer_ChargeState &) { ++reports; });
   vehicle_->charge_state_poll(TeslaBLE::WakePolicy::WAKE_IF_NEEDED);
   vehicle_->loop();
   auto writes = mock_ble_->get_written_data();
@@ -3396,14 +3394,11 @@ TEST_F(VehicleInternalTest, RecoveryChargeReportsRequireCurrentRequestCorrelatio
   vehicle_->on_rx_data(frame_universal_message(message));
   vehicle_->loop();
   EXPECT_EQ(reports, 0);
+  // The request UUID travels unencrypted, so any BLE peer can echo it. A
+  // plaintext reply that carries it still feeds ordinary state only.
   message.request_uuid.bytes[0] ^= 1;
-  const auto matching = frame_universal_message(message);
-  vehicle_->on_rx_data(matching);
+  vehicle_->on_rx_data(frame_universal_message(message));
   vehicle_->loop();
-  EXPECT_EQ(reports, 1);
-  EXPECT_EQ(observed_uuid, TeslaBLE::format_hex(uuid.data(), uuid.size()));
-  vehicle_->loop();
-  vehicle_->on_rx_data(matching);
-  vehicle_->loop();
-  EXPECT_EQ(reports, 1);  // a completed request cannot renew recovery freshness
+  EXPECT_EQ(reports, 0);
+  EXPECT_GT(ordinary_reports, 0);
 }

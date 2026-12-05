@@ -978,6 +978,7 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
     }
     return;
   }
+  bool authenticated = false;
   if (msg.which_sub_sigData == UniversalMessage_RoutableMessage_signature_data_tag &&
       msg.sub_sigData.signature_data.which_sig_type == Signatures_SignatureData_AES_GCM_Response_data_tag) {
     auto *peer = context ? client_->get_peer(context->domain) : nullptr;
@@ -1000,6 +1001,7 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
     plaintext.size = length;
     msg.payload.protobuf_message_as_bytes = plaintext;
     msg.which_sub_sigData = 0;
+    authenticated = true;
   }
   if (matches_request && msg.has_signedMessageStatus) {
     bool has_session_error = false;
@@ -1033,7 +1035,7 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
         break;
       case UniversalMessage_Domain_DOMAIN_INFOTAINMENT:
         if (context || msg.request_uuid.size == 0) {
-          handle_carserver_message_(msg, context);
+          handle_carserver_message_(msg, context, authenticated);
         }
         break;
       default:
@@ -1222,8 +1224,8 @@ void TeslaBLE::Vehicle::handle_vcsec_message_(const UniversalMessage_RoutableMes
   }
 }
 
-void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_RoutableMessage &msg,
-                                                  RequestContext *context) {
+void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context,
+                                                  bool authenticated) {
   const auto generation = connection_generation_;
   LOG_DEBUG("Processing CarServer message");
   CarServer_Response response = CarServer_Response_init_default;
@@ -1251,12 +1253,11 @@ void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_Routabl
       charging_power_ = charging_power_estimator_.update(vd.charge_state);
     }
     emit_if(vd.has_charge_state, charge_state_callback_, vd.charge_state);
-    if (generation == connection_generation_ && vd.has_charge_state && context && context->active &&
-        context->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT &&
-        msg.request_uuid.size == context->uuid.size() &&
-        std::equal(context->uuid.begin(), context->uuid.end(), msg.request_uuid.bytes) &&
-        correlated_charge_state_callback_) {
-      correlated_charge_state_callback_(vd.charge_state, format_hex(context->uuid.data(), context->uuid.size()));
+    // Decryption binds the response to the request hash and rejects replayed
+    // counters, so an authenticated response belongs to this active request.
+    if (generation == connection_generation_ && vd.has_charge_state && authenticated && context && context->active &&
+        context->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT && correlated_charge_state_callback_) {
+      correlated_charge_state_callback_(vd.charge_state);
     }
     emit_if(vd.has_climate_state, climate_state_callback_, vd.climate_state);
     emit_if(vd.has_drive_state, drive_state_callback_, vd.drive_state);

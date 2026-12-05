@@ -219,10 +219,11 @@ class Vehicle {
   void set_charge_state_callback(std::function<void(const CarServer_ChargeState &)> cb) {
     charge_state_callback_ = std::move(cb);
   }
-  // Recovery consumers need the actual correlated native response, rather
-  // than an entity echo or an unsolicited/replayed charge-state notification.
-  void set_correlated_charge_state_callback(
-      std::function<void(const CarServer_ChargeState &, const std::string &)> cb) {
+  // Fires once for each charge state the vehicle returns in an authenticated
+  // (AES-GCM verified) response to the active Infotainment request. Unlike
+  // set_charge_state_callback it ignores unsolicited, replayed and
+  // unencrypted data, so a report proves the vehicle answered a new request.
+  void set_correlated_charge_state_callback(std::function<void(const CarServer_ChargeState &)> cb) {
     correlated_charge_state_callback_ = std::move(cb);
   }
   const ChargingPower &charging_power() const { return charging_power_; }
@@ -433,7 +434,7 @@ class Vehicle {
 
   std::function<void(const VCSEC_VehicleStatus &)> vehicle_status_callback_;
   std::function<void(const CarServer_ChargeState &)> charge_state_callback_;
-  std::function<void(const CarServer_ChargeState &, const std::string &)> correlated_charge_state_callback_;
+  std::function<void(const CarServer_ChargeState &)> correlated_charge_state_callback_;
   ChargingPowerEstimator charging_power_estimator_;
   ChargingPower charging_power_;
   std::function<void(const CarServer_ClimateState &)> climate_state_callback_;
@@ -500,7 +501,8 @@ class Vehicle {
  private:
   void handle_vcsec_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context,
                              bool matches_request);
-  void handle_carserver_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context);
+  void handle_carserver_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context,
+                                 bool authenticated);
   bool handle_session_info_message_(const UniversalMessage_RoutableMessage &msg, RequestContext &context);
   void handle_auth_timeout_common_(const std::shared_ptr<Command> &command, const std::string &domain_name,
                                    CommandState retry_state);

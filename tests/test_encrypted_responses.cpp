@@ -575,3 +575,36 @@ TEST_F(EncryptedResponseTest, WakeAndProbeKeepIndependentRoutingAndReplayContext
     vehicle_->set_vehicle_status_callback(nullptr);
   }
 }
+
+TEST_F(EncryptedResponseTest, CorrelatedChargeReportFiresOncePerAuthenticatedResponse) {
+  int reports = 0;
+  vehicle_->set_correlated_charge_state_callback([&](const CarServer_ChargeState &) { ++reports; });
+  vehicle_->charge_state_poll(TeslaBLE::WakePolicy::WAKE_IF_NEEDED);
+  vehicle_->loop();
+  vehicle_->loop();
+  const auto writes = mock_ble_->get_written_data();
+  ASSERT_EQ(writes.size(), 1U) << "Preloaded sessions should send the poll directly";
+
+  CarServer_Response content = CarServer_Response_init_default;
+  content.which_response_msg = CarServer_Response_vehicleData_tag;
+  content.response_msg.vehicleData.has_charge_state = true;
+  auto &charge = content.response_msg.vehicleData.charge_state;
+  charge.has_charging_state = true;
+  charge.charging_state.which_type = CarServer_ChargeState_ChargingState_Stopped_tag;
+  pb_byte_t payload[256];
+  size_t payload_length = sizeof(payload);
+  ASSERT_EQ(TeslaBLE::pb_encode_fields(payload, &payload_length, CarServer_Response_fields, &content),
+            TeslaBLE_Status_E_OK);
+  const auto response = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201,
+                                                writes.front(), payload, payload_length);
+  ASSERT_FALSE(response.empty());
+
+  vehicle_->on_rx_data(response);
+  vehicle_->loop();
+  EXPECT_EQ(reports, 1);
+
+  // A replay of the same authenticated frame cannot produce a second report.
+  vehicle_->on_rx_data(response);
+  vehicle_->loop();
+  EXPECT_EQ(reports, 1);
+}

@@ -84,7 +84,7 @@ if(DEFINED ENV{IDF_PATH} AND COMMAND idf_component_register)
         FetchContent_Declare(
             nanopb
             GIT_REPOSITORY https://github.com/nanopb/nanopb.git
-            GIT_TAG 0.4.9.1
+            GIT_TAG 0.4.9.3
             GIT_SHALLOW TRUE
         )
         FetchContent_GetProperties(nanopb)
@@ -153,10 +153,10 @@ else()
     FetchContent_Declare(
         nanopb
         GIT_REPOSITORY https://github.com/nanopb/nanopb.git
-        GIT_TAG 0.4.9.1
+        GIT_TAG 0.4.9.3
         GIT_SHALLOW TRUE
     )
-    set(TESLABLE_MBEDTLS_TAG "mbedtls-3.6.6-idf" CACHE STRING "Espressif Mbed TLS fork tag for standalone builds")
+    set(TESLABLE_MBEDTLS_TAG "mbedtls-3.6.8-idf" CACHE STRING "Espressif Mbed TLS fork tag for standalone builds")
     FetchContent_Declare(
         mbedtls
         GIT_REPOSITORY https://github.com/espressif/mbedtls.git

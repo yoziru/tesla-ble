@@ -464,6 +464,9 @@ class Vehicle {
   static constexpr size_t FRAME_HEADER_SIZE = 2;
   static constexpr size_t MAX_MESSAGE_SIZE = 2048;
   static constexpr size_t MAX_RX_BUFFER_SIZE = MAX_MESSAGE_SIZE * 2;
+  // Bytes kept after a failed recovery: a frame still in progress starts within this many bytes of the end,
+  // because no valid frame is longer than one maximum message plus its header.
+  static constexpr size_t MAX_RETAINED_RX_SIZE = MAX_MESSAGE_SIZE + FRAME_HEADER_SIZE;
   std::vector<uint8_t> rx_buffer_;
   std::shared_ptr<Command> peek_command_() const;
   void process_command_queue_();

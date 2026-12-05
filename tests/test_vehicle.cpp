@@ -1019,6 +1019,31 @@ TEST_F(VehicleTest, MalformedProtobufBeforeValidFrameIsSkipped) {
   EXPECT_EQ(message_count, 1U);
 }
 
+TEST_F(VehicleTest, UndecodableNotificationsKeepRetainedBufferWithinOneFrame) {
+  // No valid frame is longer than one maximum message, so retained bytes beyond that can never complete.
+  constexpr size_t kMaxRetainedBytes = 2048 + 2;
+  size_t message_count = 0;
+  vehicle_->set_message_callback([&](const UniversalMessage_RoutableMessage &) { message_count++; });
+
+  // A 224-byte notification whose length prefix claims 222 bytes, and whose body never decodes.
+  std::vector<uint8_t> first = {0x00, 0xDE};
+  first.resize(224, 0xFF);
+  vehicle_->on_rx_data(first);
+  vehicle_->loop();
+
+  // Later 35-byte notifications fail the same way and must not grow the retained buffer.
+  for (int i = 0; i < 200; ++i) {
+    vehicle_->on_rx_data(std::vector<uint8_t>(35, 0xFF));
+    ASSERT_LE(vehicle_->rx_buffer_for_testing().size(), kMaxRetainedBytes) << "after notification " << i;
+  }
+  EXPECT_EQ(message_count, 0U);
+
+  auto frame = frame_bytes(MOCK_VCSEC_MESSAGE, sizeof(MOCK_VCSEC_MESSAGE));
+  vehicle_->on_rx_data(frame);
+  vehicle_->loop();
+  EXPECT_EQ(message_count, 1U) << "A valid frame after the undecodable data should still decode";
+}
+
 TEST_F(VehicleTest, IdenticalNotificationsAcrossReconnectArePreserved) {
   size_t message_count = 0;
   vehicle_->set_message_callback([&](const UniversalMessage_RoutableMessage &) { message_count++; });

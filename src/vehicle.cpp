@@ -807,8 +807,8 @@ void TeslaBLE::Vehicle::process_complete_message() {
     LOG_ERROR("Invalid message length %d, attempting buffer recovery", msg_len);
     if (!attempt_buffer_recovery_(msg_len)) {
       LOG_WARNING("Buffer recovery found no complete frame, retaining data for fragmented recovery");
-      if (rx_buffer_.size() > MAX_RX_BUFFER_SIZE) {
-        rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.end() - MAX_RX_BUFFER_SIZE);
+      if (rx_buffer_.size() > MAX_RETAINED_RX_SIZE) {
+        rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.end() - MAX_RETAINED_RX_SIZE);
       }
       recovery_attempted_ = true;
       return;
@@ -840,8 +840,8 @@ void TeslaBLE::Vehicle::process_complete_message() {
     LOG_ERROR("Failed to parse Universal Message (buffer size: %zu) - attempting buffer recovery", rx_buffer_.size());
     if (recovery_attempted_ || !attempt_buffer_recovery_(msg_len)) {
       LOG_WARNING("Buffer recovery failed after parse error, retaining data for fragmented recovery");
-      if (rx_buffer_.size() > MAX_RX_BUFFER_SIZE) {
-        rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.end() - MAX_RX_BUFFER_SIZE);
+      if (rx_buffer_.size() > MAX_RETAINED_RX_SIZE) {
+        rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.end() - MAX_RETAINED_RX_SIZE);
       }
       recovery_attempted_ = true;
     } else {

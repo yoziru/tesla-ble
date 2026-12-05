@@ -405,7 +405,7 @@ TeslaBLE_Status_E CryptoUtils::sha256_hash(const pb_byte_t *input, size_t input_
 TeslaBLE_Status_E CryptoUtils::aes_gcm_encrypt(const uint8_t *key, const uint8_t *nonce, const uint8_t *additional_data,
                                                size_t additional_data_length, const uint8_t *input, size_t input_length,
                                                uint8_t *output, size_t output_size, uint8_t *tag) {
-  if (!key || !nonce || !output || !tag || (!input && input_length != 0) || output_size < input_length) {
+  if (!key || !nonce || !tag || (input_length != 0 && (!input || !output)) || output_size < input_length) {
     return TeslaBLE_Status_E_ERROR_INVALID_PARAMS;
   }
 
@@ -445,7 +445,7 @@ TeslaBLE_Status_E CryptoUtils::aes_gcm_encrypt(const uint8_t *key, const uint8_t
 TeslaBLE_Status_E CryptoUtils::aes_gcm_decrypt(const uint8_t *key, const uint8_t *nonce, const uint8_t *additional_data,
                                                size_t additional_data_length, const uint8_t *input, size_t input_length,
                                                const uint8_t *tag, uint8_t *output, size_t output_size) {
-  if (!key || !nonce || !tag || !output || (!input && input_length != 0) || output_size < input_length) {
+  if (!key || !nonce || !tag || (input_length != 0 && (!input || !output)) || output_size < input_length) {
     return TeslaBLE_Status_E_ERROR_INVALID_PARAMS;
   }
 

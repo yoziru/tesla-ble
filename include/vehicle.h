@@ -219,10 +219,11 @@ class Vehicle {
   void set_charge_state_callback(std::function<void(const CarServer_ChargeState &)> cb) {
     charge_state_callback_ = std::move(cb);
   }
-  // Fires once for each charge state the vehicle returns in an authenticated
-  // (AES-GCM verified) response to the active Infotainment request. Unlike
-  // set_charge_state_callback it ignores unsolicited, replayed and
-  // unencrypted data, so a report proves the vehicle answered a new request.
+  // Fires at most once per request: for the first charge state the vehicle
+  // returns in an authenticated (AES-GCM verified) response to the active
+  // Infotainment request. Unlike set_charge_state_callback it ignores
+  // unsolicited, replayed and unencrypted data and any later frames for the
+  // same request, so each report proves the vehicle answered a new request.
   void set_correlated_charge_state_callback(std::function<void(const CarServer_ChargeState &)> cb) {
     correlated_charge_state_callback_ = std::move(cb);
   }

@@ -526,7 +526,7 @@ class Vehicle {
   void handle_vcsec_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context, bool matches_request,
                              bool authenticated);
   void handle_carserver_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context,
-                                 bool authenticated);
+                                 bool authenticated, const std::vector<pb_byte_t> *inflated = nullptr);
   bool handle_session_info_message_(const UniversalMessage_RoutableMessage &msg, RequestContext &context);
   void handle_auth_timeout_common_(const std::shared_ptr<Command> &command, const std::string &domain_name,
                                    CommandState retry_state);

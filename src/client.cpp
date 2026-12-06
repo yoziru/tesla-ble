@@ -558,6 +558,26 @@ bool extract_precondition_schedules(const pb_byte_t *response, size_t length,
   return true;
 }
 
+int Client::decode_car_server_response(const pb_byte_t *data, size_t length, CarServer_Response *output,
+                                       MediaNowPlaying *media_now_playing, std::string *software_update_version,
+                                       std::vector<PreconditionScheduleEntry> *precondition_schedules) {
+  pb_istream_t stream = pb_istream_from_buffer(data, length);
+  if (!pb_decode(&stream, CarServer_Response_fields, output)) {
+    LOG_ERROR("[decode_car_server_response] Decoding failed: %s", PB_GET_ERROR(&stream));
+    return TeslaBLE_Status_E_ERROR_PB_DECODING;
+  }
+  if (media_now_playing) {
+    extract_media_now_playing(data, length, media_now_playing);
+  }
+  if (software_update_version) {
+    extract_software_update_version(data, length, *software_update_version);
+  }
+  if (precondition_schedules) {
+    extract_precondition_schedules(data, length, *precondition_schedules);
+  }
+  return TeslaBLE_Status_E_OK;
+}
+
 int Client::parse_payload_car_server_response(
     UniversalMessage_RoutableMessage_protobuf_message_as_bytes_t *input_buffer,
     Signatures_SignatureData *signature_data, pb_size_t which_sub_sig_data,
@@ -615,20 +635,10 @@ int Client::parse_payload_car_server_response(
         return TeslaBLE_Status_E_ERROR_DECRYPT;
     }
   } else {
-    pb_istream_t stream = pb_istream_from_buffer(input_buffer->bytes, input_buffer->size);
-    bool status = pb_decode(&stream, CarServer_Response_fields, output);
-    if (!status) {
-      LOG_ERROR("[parse_payload_car_server_response] Decoding failed: %s", PB_GET_ERROR(&stream));
-      return TeslaBLE_Status_E_ERROR_PB_DECODING;
-    }
-    if (media_now_playing) {
-      extract_media_now_playing(input_buffer->bytes, input_buffer->size, media_now_playing);
-    }
-    if (software_update_version) {
-      extract_software_update_version(input_buffer->bytes, input_buffer->size, *software_update_version);
-    }
-    if (precondition_schedules) {
-      extract_precondition_schedules(input_buffer->bytes, input_buffer->size, *precondition_schedules);
+    const int status = decode_car_server_response(input_buffer->bytes, input_buffer->size, output, media_now_playing,
+                                                  software_update_version, precondition_schedules);
+    if (status != TeslaBLE_Status_E_OK) {
+      return status;
     }
   }
 
@@ -790,7 +800,7 @@ bool Client::verify_session_info_tag(const Signatures_SessionInfo &session_info,
 
 int Client::build_universal_message_with_payload(pb_byte_t *payload, size_t payload_length,
                                                  UniversalMessage_Domain domain, pb_byte_t *output_buffer,
-                                                 size_t *output_length, bool encrypt_payload) {
+                                                 size_t *output_length, bool encrypt_payload, uint32_t extra_flags) {
   LOG_DEBUG("[build_universal_message_with_payload] Called with payload=%p, payload_length=%zu, domain=%d",
             static_cast<void *>(payload), payload_length, static_cast<int>(domain));
 
@@ -809,6 +819,7 @@ int Client::build_universal_message_with_payload(pb_byte_t *payload, size_t payl
 
   UniversalMessage_RoutableMessage universal_message = UniversalMessage_RoutableMessage_init_default;
   prepare_routable_message_(universal_message, domain);
+  universal_message.flags |= extra_flags;
 
   store_last_request_uuid_(domain, universal_message.uuid.bytes, universal_message.uuid.size);
 
@@ -979,8 +990,8 @@ int Client::build_unsigned_message_payload_(VCSEC_UnsignedMessage *message, pb_b
                                                     output_length, encrypt_payload);
 }
 
-int Client::build_car_server_action_payload_(CarServer_Action *action, pb_byte_t *output_buffer,
-                                             size_t *output_length) {
+int Client::build_car_server_action_payload_(CarServer_Action *action, pb_byte_t *output_buffer, size_t *output_length,
+                                             uint32_t extra_flags) {
   pb_byte_t payload_buffer[UniversalMessage_RoutableMessage_size];
   size_t payload_length = 0;
   int return_code = pb_encode_fields(payload_buffer, &payload_length, CarServer_Action_fields, action);
@@ -990,8 +1001,9 @@ int Client::build_car_server_action_payload_(CarServer_Action *action, pb_byte_t
   }
 
   // build universal message
-  return_code = this->build_universal_message_with_payload(
-      payload_buffer, payload_length, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, output_buffer, output_length, true);
+  return_code = this->build_universal_message_with_payload(payload_buffer, payload_length,
+                                                           UniversalMessage_Domain_DOMAIN_INFOTAINMENT, output_buffer,
+                                                           output_length, true, extra_flags);
   if (return_code != 0) {
     LOG_ERROR("Failed to build car action message");
     return 1;
@@ -1067,8 +1079,10 @@ int Client::build_car_server_get_vehicle_data_message(pb_byte_t *output_buffer, 
 
   size_t universal_encode_buffer_size = UniversalMessage_RoutableMessage_size;
   std::vector<pb_byte_t> universal_encode_buffer(UniversalMessage_RoutableMessage_size);
-  int status =
-      this->build_car_server_action_payload_(&action, universal_encode_buffer.data(), &universal_encode_buffer_size);
+  // Vehicle data replies can exceed the car's size cap, so offer to take them
+  // zlib-compressed. Commands keep the plain flags.
+  int status = this->build_car_server_action_payload_(&action, universal_encode_buffer.data(),
+                                                      &universal_encode_buffer_size, VEHICLE_DATA_REQUEST_EXTRA_FLAGS);
   if (status != 0) {
     LOG_ERROR("Failed to build car action message");
     return status;

@@ -4,6 +4,8 @@
 #define TESLA_LOG_TAG "TeslaBLE"
 #endif
 
+#include <cstddef>
+#include <cstdint>
 #include <cstdarg>
 
 #ifdef ESP_PLATFORM
@@ -21,6 +23,18 @@ LogCallback get_log_callback();
 
 void log_internal(LogLevel level, const char *tag, int line, const char *format, ...)
     __attribute__((format(printf, 4, 5)));
+
+// RoutableMessage.flags bits not in the published universal_message.proto
+// (see teslamotors/vehicle-command#547). The client sets SUPPORTS, the car sets
+// COMPRESSED on a reply whose decrypted payload is a zlib stream.
+inline constexpr uint32_t FLAG_MASK_COMPRESSED_ZLIB = 1U << 3;
+inline constexpr uint32_t FLAG_MASK_SUPPORTS_COMPRESSION_ZLIB = 1U << 4;
+inline constexpr size_t MAX_INFLATED_RESPONSE_SIZE = 4096;
+#ifdef TESLABLE_HAS_ZLIB
+inline constexpr uint32_t VEHICLE_DATA_REQUEST_EXTRA_FLAGS = FLAG_MASK_SUPPORTS_COMPRESSION_ZLIB;
+#else
+inline constexpr uint32_t VEHICLE_DATA_REQUEST_EXTRA_FLAGS = 0;
+#endif
 
 }  // namespace TeslaBLE
 

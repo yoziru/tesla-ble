@@ -9,6 +9,9 @@
  */
 
 #include <gtest/gtest.h>
+#ifdef TESLABLE_HAS_ZLIB
+#include <zlib.h>
+#endif
 
 #include <client.h>
 #include <peer.h>
@@ -125,7 +128,8 @@ std::array<pb_byte_t, 17> request_hash_from_frame(Client &parser, const std::vec
 // response AD (request hash, flags, fault, response counter) + AES-GCM with the session key.
 std::vector<uint8_t> make_encrypted_response(Client &helper, UniversalMessage_Domain domain, uint32_t counter,
                                              const std::vector<uint8_t> &request_frame, const pb_byte_t *payload,
-                                             size_t payload_length, std::optional<uint32_t> ad_counter_override = {}) {
+                                             size_t payload_length, std::optional<uint32_t> ad_counter_override = {},
+                                             uint32_t extra_flags = 0) {
   if (request_frame.size() <= 2) {
     return {};
   }
@@ -143,7 +147,7 @@ std::vector<uint8_t> make_encrypted_response(Client &helper, UniversalMessage_Do
     return {};
   }
 
-  const uint32_t flags = 1u << UniversalMessage_Flags_FLAG_ENCRYPT_RESPONSE;
+  const uint32_t flags = (1u << UniversalMessage_Flags_FLAG_ENCRYPT_RESPONSE) | extra_flags;
   std::array<pb_byte_t, 80> ad{};
   size_t ad_length = 0;
   // The response is authenticated with the counter reported in
@@ -504,6 +508,120 @@ TEST_F(EncryptedResponseTest, EmptyPreconditionScheduleStateReportsNoSchedules) 
   EXPECT_FALSE(has_window);
   EXPECT_EQ(count, 0U);
 }
+
+#ifdef TESLABLE_HAS_ZLIB
+namespace {
+
+std::vector<pb_byte_t> deflate_zlib(const pb_byte_t *data, size_t length) {
+  uLongf out_length = compressBound(length);
+  std::vector<pb_byte_t> out(out_length);
+  if (compress2(out.data(), &out_length, data, length, Z_BEST_COMPRESSION) != Z_OK) {
+    return {};
+  }
+  out.resize(out_length);
+  return out;
+}
+
+uint32_t frame_flags(Client &parser, const std::vector<uint8_t> &frame) {
+  UniversalMessage_RoutableMessage request = UniversalMessage_RoutableMessage_init_default;
+  parser.parse_universal_message(const_cast<pb_byte_t *>(frame.data()) + 2, frame.size() - 2, &request);
+  return request.flags;
+}
+
+// A charge schedule reply, padded with an unknown field to the wanted size.
+std::vector<pb_byte_t> schedule_reply(size_t padding) {
+  CarServer_Response content = CarServer_Response_init_default;
+  content.which_response_msg = CarServer_Response_vehicleData_tag;
+  content.response_msg.vehicleData.has_charge_schedule_state = true;
+  auto &state = content.response_msg.vehicleData.charge_schedule_state;
+  state.which_optional_charge_schedule_window = CarServer_ChargeScheduleState_charge_schedule_window_tag;
+  auto &window = state.optional_charge_schedule_window.charge_schedule_window;
+  window.enabled = true;
+  window.end_time = 480;
+  pb_byte_t payload[256];
+  size_t length = sizeof(payload);
+  if (TeslaBLE::pb_encode_fields(payload, &length, CarServer_Response_fields, &content) != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+  std::vector<pb_byte_t> out(payload, payload + length);
+  if (padding > 0) {
+    // field 1000, length-delimited
+    out.push_back(0xC2);
+    out.push_back(0x3E);
+    out.push_back(static_cast<pb_byte_t>(0x80 | (padding & 0x7F)));
+    out.push_back(static_cast<pb_byte_t>(padding >> 7));
+    out.insert(out.end(), padding, 'x');
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(EncryptedResponseTest, OnlyVehicleDataRequestsOfferCompression) {
+  OperationOutcome outcome = OperationOutcome::FAILED;
+  auto command = send_climate_command(&outcome);
+  ASSERT_FALSE(command.empty());
+  EXPECT_EQ(frame_flags(*helper_, command), 0x02u);
+
+  std::array<pb_byte_t, 1200> buffer{};
+  size_t length = buffer.size();
+  ASSERT_EQ(helper_->build_car_server_get_vehicle_data_message(buffer.data(), &length,
+                                                               CarServer_GetVehicleData_getDriveState_tag),
+            TeslaBLE_Status_E_OK);
+  EXPECT_EQ(frame_flags(*helper_, std::vector<uint8_t>(buffer.begin(), buffer.begin() + length)), 0x12u);
+}
+
+class CompressedResponseTest : public EncryptedResponseTest {
+ protected:
+  // Returns whether the charge schedule callback ran with the sent values.
+  bool deliver(const std::vector<pb_byte_t> &body, uint32_t extra_flags) {
+    bool delivered = false;
+    vehicle_->set_charge_schedule_state_callback([&](const CarServer_ChargeScheduleState &state) {
+      delivered = state.which_optional_charge_schedule_window &&
+                  state.optional_charge_schedule_window.charge_schedule_window.end_time == 480;
+    });
+    vehicle_->charge_schedule_state_poll();
+    vehicle_->loop();
+    vehicle_->loop();
+    const auto &writes = mock_ble_->get_written_data();
+    if (writes.size() != 1U) {
+      ADD_FAILURE() << "expected one request, got " << writes.size();
+      return false;
+    }
+    auto response = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201, writes.front(),
+                                            body.data(), body.size(), {}, extra_flags);
+    EXPECT_FALSE(response.empty());
+    vehicle_->on_rx_data(response);
+    vehicle_->loop();
+    return delivered;
+  }
+};
+
+TEST_F(CompressedResponseTest, CompressedReplyIsInflated) {
+  const auto plain = schedule_reply(300);
+  EXPECT_TRUE(deliver(deflate_zlib(plain.data(), plain.size()), 0x08));
+}
+
+TEST_F(CompressedResponseTest, InflatedReplyMayExceedTheFixedPayloadBuffer) {
+  const auto plain = schedule_reply(2000);
+  ASSERT_GT(plain.size(), 512u);
+  EXPECT_TRUE(deliver(deflate_zlib(plain.data(), plain.size()), 0x08));
+}
+
+TEST_F(CompressedResponseTest, UncompressedReplyStillWorks) { EXPECT_TRUE(deliver(schedule_reply(0), 0)); }
+
+TEST_F(CompressedResponseTest, TruncatedStreamIsRejected) {
+  const auto plain = schedule_reply(100);
+  auto body = deflate_zlib(plain.data(), plain.size());
+  body.resize(body.size() - 3);
+  EXPECT_FALSE(deliver(body, 0x08));
+}
+
+TEST_F(CompressedResponseTest, OversizedInflationIsRejected) {
+  const auto plain = schedule_reply(6000);
+  EXPECT_FALSE(deliver(deflate_zlib(plain.data(), plain.size()), 0x08));
+}
+#endif
 
 TEST_F(EncryptedResponseTest, ResponseWithMismatchedCounterIsRejected) {
   OperationOutcome outcome = OperationOutcome::FAILED;

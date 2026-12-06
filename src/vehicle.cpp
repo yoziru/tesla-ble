@@ -13,6 +13,9 @@
 
 #include <pb_decode.h>
 #include <pb_encode.h>
+#ifdef TESLABLE_HAS_ZLIB
+#include <zlib.h>
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -941,6 +944,31 @@ TeslaBLE::Vehicle::RequestContext *TeslaBLE::Vehicle::response_context_(const Un
   return nullptr;
 }
 
+#ifdef TESLABLE_HAS_ZLIB
+namespace {
+
+// Inflates one complete zlib stream, bounded; rejects truncated or trailing data.
+bool inflate_zlib(const pb_byte_t *input, size_t length, std::vector<pb_byte_t> &output) {
+  output.resize(TeslaBLE::MAX_INFLATED_RESPONSE_SIZE);
+  z_stream stream{};
+  if (inflateInit(&stream) != Z_OK) {
+    output.clear();
+    return false;
+  }
+  stream.next_in = const_cast<Bytef *>(input);
+  stream.avail_in = static_cast<uInt>(length);
+  stream.next_out = output.data();
+  stream.avail_out = static_cast<uInt>(output.size());
+  const int status = inflate(&stream, Z_FINISH);
+  const bool ok = status == Z_STREAM_END && stream.avail_in == 0 && stream.total_out > 0;
+  output.resize(ok ? stream.total_out : 0);
+  inflateEnd(&stream);
+  return ok;
+}
+
+}  // namespace
+#endif
+
 void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
   const auto generation = connection_generation_;
   if (message_callback_) {
@@ -957,6 +985,7 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
                                      : UniversalMessage_Domain_DOMAIN_BROADCAST);
   auto cmd = peek_command_();
   bool authenticated = false;
+  std::vector<pb_byte_t> inflated;
   const bool legacy_pairing = cmd && cmd->kind == Command::Kind::PAIRING && !request_.active &&
                               domain == UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY && msg.request_uuid.size == 0;
   const bool matches_request = context == &request_ || legacy_pairing;
@@ -1004,6 +1033,20 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
       return;
     }
     plaintext.size = length;
+    // Only inflate what has already been authenticated.
+    if (context->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT && (msg.flags & FLAG_MASK_COMPRESSED_ZLIB) &&
+        length > 0) {
+#ifdef TESLABLE_HAS_ZLIB
+      if (!inflate_zlib(plaintext.bytes, length, inflated)) {
+        LOG_ERROR("Failed to inflate compressed vehicle data reply (%zu bytes)", length);
+        return;
+      }
+      LOG_DEBUG("Inflated compressed vehicle data reply: %zu -> %zu bytes", length, inflated.size());
+#else
+      LOG_ERROR("Compressed vehicle data reply but built without zlib (%zu bytes)", length);
+      return;
+#endif
+    }
     msg.payload.protobuf_message_as_bytes = plaintext;
     msg.which_sub_sigData = 0;
     authenticated = true;
@@ -1040,7 +1083,7 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
         break;
       case UniversalMessage_Domain_DOMAIN_INFOTAINMENT:
         if (context || msg.request_uuid.size == 0) {
-          handle_carserver_message_(msg, context);
+          handle_carserver_message_(msg, context, inflated.empty() ? nullptr : &inflated);
         }
         break;
       default:
@@ -1242,18 +1285,17 @@ void TeslaBLE::Vehicle::handle_vcsec_message_(const UniversalMessage_RoutableMes
   }
 }
 
-void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_RoutableMessage &msg,
-                                                  RequestContext *context) {
+void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context,
+                                                  const std::vector<pb_byte_t> *inflated) {
   const auto generation = connection_generation_;
   LOG_DEBUG("Processing CarServer message");
   CarServer_Response response = CarServer_Response_init_default;
   MediaNowPlaying now_playing;
   std::string update_version;
   std::vector<PreconditionScheduleEntry> precondition_schedules;
-  int result = client_->parse_payload_car_server_response(
-      const_cast<UniversalMessage_RoutableMessage_protobuf_message_as_bytes_t *>(
-          &msg.payload.protobuf_message_as_bytes),
-      nullptr, 0, UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE, msg.flags, &response, nullptr,
+  const auto &raw = msg.payload.protobuf_message_as_bytes;
+  int result = client_->decode_car_server_response(
+      inflated ? inflated->data() : raw.bytes, inflated ? inflated->size() : raw.size, &response,
       media_state_callback_ ? &now_playing : nullptr, software_update_callback_ ? &update_version : nullptr,
       precondition_schedule_state_callback_ ? &precondition_schedules : nullptr);
   if (result != 0) {

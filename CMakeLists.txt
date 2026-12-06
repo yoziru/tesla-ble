@@ -196,6 +196,13 @@ else()
     
     target_link_libraries(TeslaBLE PUBLIC mbedcrypto mbedtls mbedx509)
 
+    option(TESLABLE_WITH_ZLIB "Offer and inflate zlib-compressed vehicle data replies" ON)
+    if(TESLABLE_WITH_ZLIB)
+        find_package(ZLIB REQUIRED)
+        target_link_libraries(TeslaBLE PUBLIC ZLIB::ZLIB)
+        target_compile_definitions(TeslaBLE PUBLIC TESLABLE_HAS_ZLIB=1)
+    endif()
+
     # Strict warnings for the library's own C++ sources. Scoped to this target and
     # language so third-party deps (mbedtls, nanopb) and generated .pb.c files are
     # unaffected. -Wno-format-nonliteral allows variadic log-forwarding helpers.

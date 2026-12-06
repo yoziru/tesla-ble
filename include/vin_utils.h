@@ -22,6 +22,7 @@ namespace TeslaBLE {
  *
  * @param vin The 17-character Vehicle Identification Number
  * @return The BLE advertisement name (e.g., "S1a87a5a75f3df858C"), or empty string on error
+ *         (VIN null or not 17 characters, or hashing failed, e.g. PSA Crypto did not initialise)
  */
 std::string get_vin_advertisement_name(const char *vin);
 std::string get_vin_advertisement_name(const std::string &vin);

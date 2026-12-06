@@ -117,7 +117,7 @@ class Client {
 
   int build_universal_message_with_payload(pb_byte_t *payload, size_t payload_length, UniversalMessage_Domain domain,
                                            pb_byte_t *output_buffer, size_t *output_length,
-                                           bool encrypt_payload = false);
+                                           bool encrypt_payload = false, uint32_t extra_flags = 0);
 
   int build_vcsec_information_request_message(VCSEC_InformationRequestType request_type, pb_byte_t *output_buffer,
                                               size_t *output_length, uint32_t key_slot = 0);
@@ -157,6 +157,13 @@ class Client {
 
   int parse_payload_session_info(UniversalMessage_RoutableMessage_session_info_t *input_buffer,
                                  Signatures_SessionInfo *output);
+  // Decodes an already decrypted CarServer.Response of any length (an inflated
+  // reply can exceed the fixed protobuf_message_as_bytes buffer).
+  int decode_car_server_response(const pb_byte_t *data, size_t length, CarServer_Response *output,
+                                 MediaNowPlaying *media_now_playing = nullptr,
+                                 std::string *software_update_version = nullptr,
+                                 std::vector<PreconditionScheduleEntry> *precondition_schedules = nullptr);
+
   int parse_payload_car_server_response(UniversalMessage_RoutableMessage_protobuf_message_as_bytes_t *input_buffer,
                                         Signatures_SignatureData *signature_data, pb_size_t which_sub_sig_data,
                                         UniversalMessage_MessageFault_E signed_message_fault, uint32_t response_flags,
@@ -176,7 +183,8 @@ class Client {
   int build_unsigned_message_payload_(VCSEC_UnsignedMessage *message, pb_byte_t *output_buffer, size_t *output_length,
                                       bool encrypt_payload = false);
 
-  int build_car_server_action_payload_(CarServer_Action *action, pb_byte_t *output_buffer, size_t *output_length);
+  int build_car_server_action_payload_(CarServer_Action *action, pb_byte_t *output_buffer, size_t *output_length,
+                                       uint32_t extra_flags = 0);
 
   // Core components
   CryptoContext crypto_context_;

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 6.6.0
+
 Crypto now goes through the PSA Crypto API, so the library builds on Mbed TLS
 3.6 (ESP-IDF 5.3+) and Mbed TLS 4.x (ESP-IDF 6). Saved private keys keep the
 same PEM format, so upgrading or downgrading keeps pairing.
@@ -13,6 +15,16 @@ same PEM format, so upgrading or downgrading keeps pairing.
 - `CryptoUtils::generate_random_bytes()` no longer takes a
   `mbedtls_ctr_drbg_context *`; it uses the PSA random generator.
 - Needs ESP-IDF 5.3 or later (Mbed TLS 3.6).
+
+### Added
+
+- `Vehicle::set_correlated_charge_state_callback()` reports a charge state only
+  for an authenticated reply to the active request, at most once per request
+  (#126).
+
+### Fixed
+
+- Retained RX data is bounded to one frame after a failed recovery (#141).
 
 ### Notes
 

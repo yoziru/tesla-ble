@@ -1040,7 +1040,7 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
         break;
       case UniversalMessage_Domain_DOMAIN_INFOTAINMENT:
         if (context || msg.request_uuid.size == 0) {
-          handle_carserver_message_(msg, context);
+          handle_carserver_message_(msg, context, authenticated);
         }
         break;
       default:
@@ -1242,8 +1242,8 @@ void TeslaBLE::Vehicle::handle_vcsec_message_(const UniversalMessage_RoutableMes
   }
 }
 
-void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_RoutableMessage &msg,
-                                                  RequestContext *context) {
+void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context,
+                                                  bool authenticated) {
   const auto generation = connection_generation_;
   LOG_DEBUG("Processing CarServer message");
   CarServer_Response response = CarServer_Response_init_default;
@@ -1273,6 +1273,15 @@ void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_Routabl
       charging_power_ = charging_power_estimator_.update(vd.charge_state);
     }
     emit_if(vd.has_charge_state, charge_state_callback_, vd.charge_state);
+    // Decryption binds the response to the request hash and rejects replayed
+    // counters, so an authenticated response belongs to this active request.
+    // Report only the first one, so each report stands for a separate request.
+    if (generation == connection_generation_ && vd.has_charge_state && authenticated && context && context->active &&
+        !context->charge_state_reported && context->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT &&
+        correlated_charge_state_callback_) {
+      context->charge_state_reported = true;
+      correlated_charge_state_callback_(vd.charge_state);
+    }
     emit_if(vd.has_climate_state, climate_state_callback_, vd.climate_state);
     emit_if(vd.has_drive_state, drive_state_callback_, vd.drive_state);
     emit_if(vd.has_tire_pressure_state, tire_pressure_callback_, vd.tire_pressure_state);

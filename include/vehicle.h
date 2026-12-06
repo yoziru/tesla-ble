@@ -1,4 +1,5 @@
 #pragma once
+#define TESLABLE_CORRELATED_CHARGE_STATE 1
 
 #include "adapters.h"
 #include "charging_power.h"
@@ -218,6 +219,14 @@ class Vehicle {
   void set_charge_state_callback(std::function<void(const CarServer_ChargeState &)> cb) {
     charge_state_callback_ = std::move(cb);
   }
+  // Fires at most once per request: for the first charge state the vehicle
+  // returns in an authenticated (AES-GCM verified) response to the active
+  // Infotainment request. Unlike set_charge_state_callback it ignores
+  // unsolicited, replayed and unencrypted data and any later frames for the
+  // same request, so each report proves the vehicle answered a new request.
+  void set_correlated_charge_state_callback(std::function<void(const CarServer_ChargeState &)> cb) {
+    correlated_charge_state_callback_ = std::move(cb);
+  }
   const ChargingPower &charging_power() const { return charging_power_; }
   void set_climate_state_callback(std::function<void(const CarServer_ClimateState &)> cb) {
     climate_state_callback_ = std::move(cb);
@@ -417,6 +426,7 @@ class Vehicle {
     std::chrono::steady_clock::time_point sent_at{};
     SlidingWindow responses;
     bool active = false;
+    bool charge_state_reported = false;
   };
   RequestContext request_;
   RequestContext wake_probe_;
@@ -443,6 +453,7 @@ class Vehicle {
 
   std::function<void(const VCSEC_VehicleStatus &)> vehicle_status_callback_;
   std::function<void(const CarServer_ChargeState &)> charge_state_callback_;
+  std::function<void(const CarServer_ChargeState &)> correlated_charge_state_callback_;
   ChargingPowerEstimator charging_power_estimator_;
   ChargingPower charging_power_;
   std::function<void(const CarServer_ClimateState &)> climate_state_callback_;
@@ -514,7 +525,8 @@ class Vehicle {
  private:
   void handle_vcsec_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context, bool matches_request,
                              bool authenticated);
-  void handle_carserver_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context);
+  void handle_carserver_message_(const UniversalMessage_RoutableMessage &msg, RequestContext *context,
+                                 bool authenticated);
   bool handle_session_info_message_(const UniversalMessage_RoutableMessage &msg, RequestContext &context);
   void handle_auth_timeout_common_(const std::shared_ptr<Command> &command, const std::string &domain_name,
                                    CommandState retry_state);

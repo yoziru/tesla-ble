@@ -216,6 +216,8 @@ jobs:
           ln -s "$GITHUB_WORKSPACE" examples/esp_idf/components/tesla_ble
 
       - name: Build probe app
+        # The container entrypoint normally exports the IDF environment; GitHub bypasses it.
         run: |
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
           idf.py -C examples/esp_idf -B build set-target ${{ matrix.target }}
           idf.py -C examples/esp_idf -B build build

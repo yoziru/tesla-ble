@@ -51,7 +51,6 @@ jobs:
   checks:
     name: ${{ matrix.check-name }}
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.allow_failure == true }}
     strategy:
       fail-fast: false # Show all failures instead of stopping early
       matrix:
@@ -193,3 +192,29 @@ jobs:
           cmake ../examples/simple -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build . --config ${{ env.BUILD_TYPE }}
           ./simple
+
+  esp_idf:
+    name: ESP-IDF ${{ matrix.idf }} (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        idf: ["5.5.6", "6.0.1"]
+        target: ["esp32", "esp32s3", "esp32c6"]
+    container: espressif/idf:v${{ matrix.idf }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Link this checkout as the tesla_ble component
+        run: |
+          mkdir -p examples/esp_idf/components
+          ln -s "$GITHUB_WORKSPACE" examples/esp_idf/components/tesla_ble
+
+      - name: Build probe app
+        # The container entrypoint normally exports the IDF environment; GitHub bypasses it.
+        run: |
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
+          idf.py -C examples/esp_idf -B build set-target ${{ matrix.target }}
+          idf.py -C examples/esp_idf -B build build

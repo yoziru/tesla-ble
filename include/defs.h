@@ -30,11 +30,6 @@ void log_internal(LogLevel level, const char *tag, int line, const char *format,
 inline constexpr uint32_t FLAG_MASK_COMPRESSED_ZLIB = 1U << 3;
 inline constexpr uint32_t FLAG_MASK_SUPPORTS_COMPRESSION_ZLIB = 1U << 4;
 inline constexpr size_t MAX_INFLATED_RESPONSE_SIZE = 4096;
-#ifdef TESLABLE_HAS_ZLIB
-inline constexpr uint32_t VEHICLE_DATA_REQUEST_EXTRA_FLAGS = FLAG_MASK_SUPPORTS_COMPRESSION_ZLIB;
-#else
-inline constexpr uint32_t VEHICLE_DATA_REQUEST_EXTRA_FLAGS = 0;
-#endif
 
 }  // namespace TeslaBLE
 

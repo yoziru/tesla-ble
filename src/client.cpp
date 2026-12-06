@@ -44,6 +44,14 @@ namespace {
 // ESP32 and vehicle, but short enough to limit replay attacks.
 constexpr int EXPIRES_AT_SECONDS = 5;
 
+// Extra RoutableMessage flags for GetVehicleData requests: offer zlib-compressed
+// replies only when this build can inflate them.
+#ifdef TESLABLE_HAS_ZLIB
+constexpr uint32_t VEHICLE_DATA_REQUEST_EXTRA_FLAGS = TeslaBLE::FLAG_MASK_SUPPORTS_COMPRESSION_ZLIB;
+#else
+constexpr uint32_t VEHICLE_DATA_REQUEST_EXTRA_FLAGS = 0;
+#endif
+
 // Minimal protobuf wire-format walker, for fields the generated structs do not keep
 // (unbounded strings). Never reads past [pos, end).
 bool read_wire_varint(const pb_byte_t *&pos, const pb_byte_t *end, uint64_t *value) {

@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.13"
       - run: uv sync --locked --only-dev
@@ -37,7 +37,7 @@ jobs:
         python: ["3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked --only-dev
@@ -51,6 +51,7 @@ jobs:
   checks:
     name: ${{ matrix.check-name }}
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.allow_failure == true }}
     strategy:
       fail-fast: false # Show all failures instead of stopping early
       matrix:
@@ -63,12 +64,24 @@ jobs:
             check-name: Tidy Check
             packages: clang-tidy-21 protobuf-compiler build-essential cmake ccache
             needs_symlink: true
+            mbedtls_tag: mbedtls-3.6.8-idf
           - check: test
             check-name: Build and Test
             packages: protobuf-compiler build-essential cmake ccache
+            mbedtls_tag: mbedtls-3.6.8-idf
+          - check: test
+            check-name: Build and Test (Mbed TLS 4.1.1)
+            packages: protobuf-compiler build-essential cmake ccache
+            mbedtls_tag: mbedtls-4.1.1
+            allow_failure: true # Expected to fail until the PSA crypto port (#129) lands
+          - check: coverage
+            check-name: C++ Coverage
+            packages: protobuf-compiler build-essential cmake ccache gcovr
+            mbedtls_tag: mbedtls-3.6.8-idf
           - check: examples
             check-name: Build Examples
             packages: protobuf-compiler build-essential cmake ccache
+            mbedtls_tag: mbedtls-3.6.8-idf
 
     steps:
       - name: Checkout
@@ -90,7 +103,7 @@ jobs:
           sudo apt-get update
 
       - name: Install apt dependencies (with cache)
-        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
+        uses: awalsh128/cache-apt-pkgs-action@v2.0.3
         with:
           packages: ${{ matrix.packages }}
           version: 1.1
@@ -126,9 +139,9 @@ jobs:
       - name: Setup ccache
         # Skip ccache for format check as it doesn't compile code
         if: matrix.check != 'format'
-        uses: hendrikmuhs/ccache-action@v1.2.24
+        uses: hendrikmuhs/ccache-action@v1.2.27
         with:
-          key: checks-${{ matrix.check }}-${{ runner.os }}-mbedtls-3.6.6
+          key: checks-${{ matrix.check }}-${{ matrix.mbedtls_tag }}-${{ runner.os }}
 
       - name: Set reusable strings
         if: matrix.check != 'format'
@@ -138,8 +151,12 @@ jobs:
 
       - name: Configure CMake
         if: matrix.check != 'format'
+        env:
+          CFLAGS: ${{ matrix.check == 'coverage' && '--coverage' || '' }}
+          CXXFLAGS: ${{ matrix.check == 'coverage' && '--coverage' || '' }}
         run: >
           cmake -B ${{ steps.strings.outputs.build-output-dir }}
+          -DTESLABLE_MBEDTLS_TAG=${{ matrix.mbedtls_tag }}
           -DCMAKE_CXX_COMPILER=g++
           -DCMAKE_C_COMPILER=gcc
           -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
@@ -157,13 +174,17 @@ jobs:
         run: ./scripts/clang-tidy.sh --check
 
       - name: Build Library
-        if: matrix.check == 'test'
+        if: matrix.check == 'test' || matrix.check == 'coverage'
         run: cmake --build ${{ steps.strings.outputs.build-output-dir }} --config ${{ env.BUILD_TYPE }} -j
 
       - name: Run Tests
-        if: matrix.check == 'test'
+        if: matrix.check == 'test' || matrix.check == 'coverage'
         working-directory: ${{ steps.strings.outputs.build-output-dir }}
         run: ctest --build-config ${{ env.BUILD_TYPE }} --output-on-failure --verbose
+
+      - name: Coverage report
+        if: matrix.check == 'coverage'
+        run: gcovr --filter '^src/' --filter '^include/' --print-summary
 
       - name: Build and run example
         if: matrix.check == 'examples'

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 6.5.0
+
+### Added
+
+- Add, remove and read precondition schedules (#128).
+
+### Fixed
+
+- An empty VCSEC reply now completes RKE and closure actions such as lock,
+  unlock, and trunk, instead of resending them (#135, fixes #134).
+- Step timers start when a command becomes runnable, not when it is queued
+  (#127).
+
+## 6.4.1
+
 ### Fixed
 
 - A `RESPONSE_MTU_EXCEEDED` reply from the car now fails the in-flight command

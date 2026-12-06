@@ -425,6 +425,7 @@ class Vehicle {
     std::chrono::steady_clock::time_point sent_at{};
     SlidingWindow responses;
     bool active = false;
+    bool charge_state_reported = false;
   };
   RequestContext request_;
   RequestContext wake_probe_;

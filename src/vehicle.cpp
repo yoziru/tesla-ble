@@ -1275,8 +1275,11 @@ void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_Routabl
     emit_if(vd.has_charge_state, charge_state_callback_, vd.charge_state);
     // Decryption binds the response to the request hash and rejects replayed
     // counters, so an authenticated response belongs to this active request.
+    // Report only the first one, so each report stands for a separate request.
     if (generation == connection_generation_ && vd.has_charge_state && authenticated && context && context->active &&
-        context->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT && correlated_charge_state_callback_) {
+        !context->charge_state_reported && context->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT &&
+        correlated_charge_state_callback_) {
+      context->charge_state_reported = true;
       correlated_charge_state_callback_(vd.charge_state);
     }
     emit_if(vd.has_climate_state, climate_state_callback_, vd.climate_state);

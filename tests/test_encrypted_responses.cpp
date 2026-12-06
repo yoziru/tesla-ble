@@ -757,7 +757,7 @@ TEST_F(EncryptedResponseTest, WakeAndProbeKeepIndependentRoutingAndReplayContext
   }
 }
 
-TEST_F(EncryptedResponseTest, CorrelatedChargeReportFiresOncePerAuthenticatedResponse) {
+TEST_F(EncryptedResponseTest, CorrelatedChargeReportFiresOncePerRequest) {
   int reports = 0;
   vehicle_->set_correlated_charge_state_callback([&](const CarServer_ChargeState &) { ++reports; });
   vehicle_->charge_state_poll(TeslaBLE::WakePolicy::WAKE_IF_NEEDED);
@@ -788,4 +788,29 @@ TEST_F(EncryptedResponseTest, CorrelatedChargeReportFiresOncePerAuthenticatedRes
   vehicle_->on_rx_data(response);
   vehicle_->loop();
   EXPECT_EQ(reports, 1);
+
+  // Nor can a second, genuinely new authenticated frame for the same request.
+  // A completed poll clears the request, so keep it open to reach the guard,
+  // as when a frame arrives while the command is not awaiting a response.
+  vehicle_->charge_state_poll(TeslaBLE::WakePolicy::WAKE_IF_NEEDED);
+  vehicle_->loop();
+  vehicle_->loop();
+  const auto next_writes = mock_ble_->get_written_data();
+  ASSERT_EQ(next_writes.size(), 2U);
+  auto &queue = vehicle_->get_command_queue_for_testing();
+  ASSERT_FALSE(queue.empty());
+  queue.front()->state = TeslaBLE::CommandState::IDLE;
+  queue.front()->next_retry_time = std::chrono::steady_clock::now() + std::chrono::hours(1);
+  const auto first_of_next = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 202,
+                                                     next_writes.back(), payload, payload_length);
+  ASSERT_FALSE(first_of_next.empty());
+  vehicle_->on_rx_data(first_of_next);
+  vehicle_->loop();
+  EXPECT_EQ(reports, 2) << "A new request gets its own report";
+  const auto second = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 203,
+                                              next_writes.back(), payload, payload_length);
+  ASSERT_FALSE(second.empty());
+  vehicle_->on_rx_data(second);
+  vehicle_->loop();
+  EXPECT_EQ(reports, 2) << "A second authenticated frame for the same request is not a new report";
 }

@@ -3380,7 +3380,7 @@ TEST_F(VehicleTest, ResponseTooLargeFaultFailsCommandWithoutIdenticalResend) {
   ASSERT_EQ(command->state, CommandState::WAITING_FOR_RESPONSE);
   const size_t writes_before_fault = mock_ble_->get_written_data().size();
 
-  // The car's fault carries no request UUID (as in the field logs).
+  // The fault omits the request UUID, which the car may do for MTU faults.
   vehicle_->on_rx_data(
       make_signed_status_fault(UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED));
   vehicle_->loop();

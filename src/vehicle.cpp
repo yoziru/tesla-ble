@@ -908,7 +908,7 @@ TeslaBLE::Vehicle::RequestContext *TeslaBLE::Vehicle::response_context_(const Un
        msg.from_destination.sub_destination.domain != expected_domain)) {
     return nullptr;
   }
-  // The car does not echo the request UUID on an MTU fault; attribute it to the request in flight.
+  // An MTU fault may omit the request UUID; attribute it to the request in flight.
   const bool unattributed_mtu_fault =
       msg.request_uuid.size == 0 && msg.has_signedMessageStatus &&
       msg.signedMessageStatus.operation_status == UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR &&

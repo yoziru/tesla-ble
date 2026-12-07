@@ -858,9 +858,9 @@ TEST_F(EncryptedResponseTest, AuthenticatedPayloadlessNonMtuFaultIsDroppedWithou
   auto request = send_climate_command(&outcome);
   ASSERT_FALSE(request.empty());
   const pb_byte_t no_payload[1] = {0};
-  auto response = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201, request,
-                                          no_payload, 0, {},
-                                          UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_TIME_EXPIRED, false);
+  auto response =
+      make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201, request, no_payload, 0, {},
+                              UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_TIME_EXPIRED, false);
   ASSERT_FALSE(response.empty());
   const auto writes_before = mock_ble_->get_written_data().size();
   vehicle_->on_rx_data(response);

@@ -123,9 +123,11 @@ std::array<pb_byte_t, 17> request_hash_from_frame(Client &parser, const std::vec
 
 // Encrypt a payload the way the vehicle does for a response to request_frame:
 // response AD (request hash, flags, fault, response counter) + AES-GCM with the session key.
-std::vector<uint8_t> make_encrypted_response(Client &helper, UniversalMessage_Domain domain, uint32_t counter,
-                                             const std::vector<uint8_t> &request_frame, const pb_byte_t *payload,
-                                             size_t payload_length, std::optional<uint32_t> ad_counter_override = {}) {
+std::vector<uint8_t> make_encrypted_response(
+    Client &helper, UniversalMessage_Domain domain, uint32_t counter, const std::vector<uint8_t> &request_frame,
+    const pb_byte_t *payload, size_t payload_length, std::optional<uint32_t> ad_counter_override = {},
+    UniversalMessage_MessageFault_E fault = UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE,
+    bool include_payload = true) {
   if (request_frame.size() <= 2) {
     return {};
   }
@@ -150,7 +152,8 @@ std::vector<uint8_t> make_encrypted_response(Client &helper, UniversalMessage_Do
   // AES_GCM_ResponseData; ad_counter_override lets tests sign with a
   // different counter than the one the message reports.
   if (peer->construct_ad_buffer(Signatures_SignatureType_SIGNATURE_TYPE_AES_GCM_RESPONSE, TEST_VIN, 0, ad.data(),
-                                &ad_length, flags, request_hash.data(), request_hash.size(), 0,
+                                &ad_length, flags, request_hash.data(), request_hash.size(),
+                                static_cast<uint32_t>(fault),
                                 ad_counter_override.value_or(counter)) != TeslaBLE_Status_E_OK) {
     return {};
   }
@@ -171,12 +174,19 @@ std::vector<uint8_t> make_encrypted_response(Client &helper, UniversalMessage_Do
   response.to_destination = request.from_destination;
   response.from_destination.which_sub_destination = UniversalMessage_Destination_domain_tag;
   response.from_destination.sub_destination.domain = domain;
-  response.which_payload = UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag;
-  response.payload.protobuf_message_as_bytes.size = static_cast<pb_size_t>(ciphertext_length);
-  std::copy_n(ciphertext.begin(), ciphertext_length, response.payload.protobuf_message_as_bytes.bytes);
+  if (include_payload) {
+    response.which_payload = UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag;
+    response.payload.protobuf_message_as_bytes.size = static_cast<pb_size_t>(ciphertext_length);
+    std::copy_n(ciphertext.begin(), ciphertext_length, response.payload.protobuf_message_as_bytes.bytes);
+  }
   response.flags = flags;
   response.request_uuid.size = request.uuid.size;
   std::copy_n(request.uuid.bytes, request.uuid.size, response.request_uuid.bytes);
+  if (fault != UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE) {
+    response.has_signedMessageStatus = true;
+    response.signedMessageStatus.operation_status = UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR;
+    response.signedMessageStatus.signed_message_fault = fault;
+  }
 
   response.which_sub_sigData = UniversalMessage_RoutableMessage_signature_data_tag;
   auto &signature_data = response.sub_sigData.signature_data;
@@ -221,8 +231,8 @@ class EncryptedResponseTest : public ::testing::Test {
   std::shared_ptr<Client> helper_;
 
   // Sends the standard "Climate On" command with the preloaded session and
-  // returns the encrypted request frame that was written.
-  std::vector<uint8_t> send_climate_command(OperationOutcome *outcome) {
+  // returns the encrypted request frame that was written. error_message, when given, receives the failure text.
+  std::vector<uint8_t> send_climate_command(OperationOutcome *outcome, std::string *error_message = nullptr) {
     vehicle_->send_command_result(
         UniversalMessage_Domain_DOMAIN_INFOTAINMENT, "Climate On",
         [](Client *client, uint8_t *buff, size_t *len) {
@@ -230,7 +240,12 @@ class EncryptedResponseTest : public ::testing::Test {
           return client->build_car_server_vehicle_action_message(buff, len, CarServer_VehicleAction_hvacAutoAction_tag,
                                                                  &enabled);
         },
-        [outcome](TeslaBLE::OperationResult result) { *outcome = result.outcome(); });
+        [outcome, error_message](TeslaBLE::OperationResult result) {
+          *outcome = result.outcome();
+          if (error_message && result.error()) {
+            *error_message = result.error()->message();
+          }
+        });
     vehicle_->loop();
     vehicle_->loop();
 
@@ -813,4 +828,45 @@ TEST_F(EncryptedResponseTest, CorrelatedChargeReportFiresOncePerRequest) {
   vehicle_->on_rx_data(second);
   vehicle_->loop();
   EXPECT_EQ(reports, 2) << "A second authenticated frame for the same request is not a new report";
+}
+
+// The car's MTU fault has no payload, and its tag does not verify against the request. Here the tag is
+// signed with counter 202 while the message reports 201, so it cannot verify.
+TEST_F(EncryptedResponseTest, MtuFaultWithoutPayloadFailsCommandWhenTagDoesNotVerify) {
+  OperationOutcome outcome = OperationOutcome::SUCCESS;
+  std::string error_message;
+  auto request = send_climate_command(&outcome, &error_message);
+  ASSERT_FALSE(request.empty());
+  const pb_byte_t no_payload[1] = {0};
+  const auto mtu_fault = UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED;
+  auto response = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201, request,
+                                          no_payload, 0, 202, mtu_fault, false);
+  ASSERT_FALSE(response.empty());
+  vehicle_->on_rx_data(response);
+  vehicle_->loop();
+  EXPECT_TRUE(vehicle_->get_command_queue_for_testing().empty())
+      << "The MTU fault answers the request; nothing is resent";
+  EXPECT_EQ(outcome, OperationOutcome::FAILED);
+  EXPECT_NE(error_message.find("MTU"), std::string::npos) << "Failed with: " << error_message;
+}
+
+// Only an MTU fault without a payload skips the authenticated branch. An authenticated reply with no payload and
+// another fault is still dropped: the command stays in flight and nothing is resent.
+TEST_F(EncryptedResponseTest, AuthenticatedPayloadlessNonMtuFaultIsDroppedWithoutResend) {
+  // Sentinel: the command has not completed until the outcome changes from SKIPPED.
+  OperationOutcome outcome = OperationOutcome::SKIPPED;
+  auto request = send_climate_command(&outcome);
+  ASSERT_FALSE(request.empty());
+  const pb_byte_t no_payload[1] = {0};
+  auto response =
+      make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201, request, no_payload, 0, {},
+                              UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_TIME_EXPIRED, false);
+  ASSERT_FALSE(response.empty());
+  const auto writes_before = mock_ble_->get_written_data().size();
+  vehicle_->on_rx_data(response);
+  vehicle_->loop();
+  vehicle_->loop();
+  EXPECT_FALSE(vehicle_->get_command_queue_for_testing().empty()) << "A dropped reply leaves the command in flight";
+  EXPECT_EQ(outcome, OperationOutcome::SKIPPED) << "A dropped reply must not complete the command";
+  EXPECT_EQ(mock_ble_->get_written_data().size(), writes_before) << "A dropped reply must not resend";
 }

@@ -984,8 +984,15 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
     }
     return;
   }
+  // The car's MTU fault has no payload, and its tag does not verify against the request. Leave it
+  // unauthenticated so the MTU handler below fails the command once, instead of dropping it and resending.
+  const bool has_payload = msg.which_payload == UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag;
+  const bool mtu_fault_without_payload = !has_payload && msg.has_signedMessageStatus &&
+                                         msg.signedMessageStatus.signed_message_fault ==
+                                             UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED;
   if (msg.which_sub_sigData == UniversalMessage_RoutableMessage_signature_data_tag &&
-      msg.sub_sigData.signature_data.which_sig_type == Signatures_SignatureData_AES_GCM_Response_data_tag) {
+      msg.sub_sigData.signature_data.which_sig_type == Signatures_SignatureData_AES_GCM_Response_data_tag &&
+      !mtu_fault_without_payload) {
     auto *peer = context ? client_->get_peer(context->domain) : nullptr;
     if (!peer || !peer->is_initialized() || context->hash_length == 0 ||
         msg.which_payload != UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag) {

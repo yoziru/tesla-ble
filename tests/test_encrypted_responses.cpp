@@ -231,8 +231,8 @@ class EncryptedResponseTest : public ::testing::Test {
   std::shared_ptr<Client> helper_;
 
   // Sends the standard "Climate On" command with the preloaded session and
-  // returns the encrypted request frame that was written.
-  std::vector<uint8_t> send_climate_command(OperationOutcome *outcome) {
+  // returns the encrypted request frame that was written. error_message, when given, receives the failure text.
+  std::vector<uint8_t> send_climate_command(OperationOutcome *outcome, std::string *error_message = nullptr) {
     vehicle_->send_command_result(
         UniversalMessage_Domain_DOMAIN_INFOTAINMENT, "Climate On",
         [](Client *client, uint8_t *buff, size_t *len) {
@@ -240,7 +240,12 @@ class EncryptedResponseTest : public ::testing::Test {
           return client->build_car_server_vehicle_action_message(buff, len, CarServer_VehicleAction_hvacAutoAction_tag,
                                                                  &enabled);
         },
-        [outcome](TeslaBLE::OperationResult result) { *outcome = result.outcome(); });
+        [outcome, error_message](TeslaBLE::OperationResult result) {
+          *outcome = result.outcome();
+          if (error_message && result.error()) {
+            *error_message = result.error()->message();
+          }
+        });
     vehicle_->loop();
     vehicle_->loop();
 
@@ -829,7 +834,8 @@ TEST_F(EncryptedResponseTest, CorrelatedChargeReportFiresOncePerRequest) {
 // signed with counter 202 while the message reports 201, so it cannot verify.
 TEST_F(EncryptedResponseTest, MtuFaultWithoutPayloadFailsCommandWhenTagDoesNotVerify) {
   OperationOutcome outcome = OperationOutcome::SUCCESS;
-  auto request = send_climate_command(&outcome);
+  std::string error_message;
+  auto request = send_climate_command(&outcome, &error_message);
   ASSERT_FALSE(request.empty());
   const pb_byte_t no_payload[1] = {0};
   const auto mtu_fault = UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED;
@@ -841,4 +847,26 @@ TEST_F(EncryptedResponseTest, MtuFaultWithoutPayloadFailsCommandWhenTagDoesNotVe
   EXPECT_TRUE(vehicle_->get_command_queue_for_testing().empty())
       << "The MTU fault answers the request; nothing is resent";
   EXPECT_EQ(outcome, OperationOutcome::FAILED);
+  EXPECT_NE(error_message.find("MTU"), std::string::npos) << "Failed with: " << error_message;
+}
+
+// Only an MTU fault without a payload skips the authenticated branch. An authenticated reply with no payload and
+// another fault is still dropped: the command stays in flight and nothing is resent.
+TEST_F(EncryptedResponseTest, AuthenticatedPayloadlessNonMtuFaultIsDroppedWithoutResend) {
+  // Sentinel: the command has not completed until the outcome changes from SKIPPED.
+  OperationOutcome outcome = OperationOutcome::SKIPPED;
+  auto request = send_climate_command(&outcome);
+  ASSERT_FALSE(request.empty());
+  const pb_byte_t no_payload[1] = {0};
+  auto response = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201, request,
+                                          no_payload, 0, {},
+                                          UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_TIME_EXPIRED, false);
+  ASSERT_FALSE(response.empty());
+  const auto writes_before = mock_ble_->get_written_data().size();
+  vehicle_->on_rx_data(response);
+  vehicle_->loop();
+  vehicle_->loop();
+  EXPECT_FALSE(vehicle_->get_command_queue_for_testing().empty()) << "A dropped reply leaves the command in flight";
+  EXPECT_EQ(outcome, OperationOutcome::SKIPPED) << "A dropped reply must not complete the command";
+  EXPECT_EQ(mock_ble_->get_written_data().size(), writes_before) << "A dropped reply must not resend";
 }

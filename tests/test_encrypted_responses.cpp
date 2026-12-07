@@ -9,6 +9,9 @@
  */
 
 #include <gtest/gtest.h>
+#ifdef TESLABLE_HAS_ZLIB
+#include <zlib.h>
+#endif
 
 #include <client.h>
 #include <peer.h>
@@ -127,7 +130,7 @@ std::vector<uint8_t> make_encrypted_response(
     Client &helper, UniversalMessage_Domain domain, uint32_t counter, const std::vector<uint8_t> &request_frame,
     const pb_byte_t *payload, size_t payload_length, std::optional<uint32_t> ad_counter_override = {},
     UniversalMessage_MessageFault_E fault = UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE,
-    bool include_payload = true) {
+    bool include_payload = true, uint32_t extra_flags = 0, uint32_t flags_flipped_after_encryption = 0) {
   if (request_frame.size() <= 2) {
     return {};
   }
@@ -145,7 +148,7 @@ std::vector<uint8_t> make_encrypted_response(
     return {};
   }
 
-  const uint32_t flags = 1u << UniversalMessage_Flags_FLAG_ENCRYPT_RESPONSE;
+  const uint32_t flags = (1u << UniversalMessage_Flags_FLAG_ENCRYPT_RESPONSE) | extra_flags;
   std::array<pb_byte_t, 80> ad{};
   size_t ad_length = 0;
   // The response is authenticated with the counter reported in
@@ -179,7 +182,8 @@ std::vector<uint8_t> make_encrypted_response(
     response.payload.protobuf_message_as_bytes.size = static_cast<pb_size_t>(ciphertext_length);
     std::copy_n(ciphertext.begin(), ciphertext_length, response.payload.protobuf_message_as_bytes.bytes);
   }
-  response.flags = flags;
+  // Flip flag bits after encryption, as a tamperer would.
+  response.flags = flags ^ flags_flipped_after_encryption;
   response.request_uuid.size = request.uuid.size;
   std::copy_n(request.uuid.bytes, request.uuid.size, response.request_uuid.bytes);
   if (fault != UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE) {
@@ -520,6 +524,141 @@ TEST_F(EncryptedResponseTest, EmptyPreconditionScheduleStateReportsNoSchedules) 
   EXPECT_EQ(count, 0U);
 }
 
+#ifdef TESLABLE_HAS_ZLIB
+namespace {
+
+std::vector<pb_byte_t> deflate_zlib(const pb_byte_t *data, size_t length) {
+  uLongf out_length = compressBound(length);
+  std::vector<pb_byte_t> out(out_length);
+  if (compress2(out.data(), &out_length, data, length, Z_BEST_COMPRESSION) != Z_OK) {
+    return {};
+  }
+  out.resize(out_length);
+  return out;
+}
+
+uint32_t frame_flags(Client &parser, const std::vector<uint8_t> &frame) {
+  UniversalMessage_RoutableMessage request = UniversalMessage_RoutableMessage_init_default;
+  parser.parse_universal_message(const_cast<pb_byte_t *>(frame.data()) + 2, frame.size() - 2, &request);
+  return request.flags;
+}
+
+// A charge schedule reply, padded with an unknown field to the wanted size.
+std::vector<pb_byte_t> schedule_reply(size_t padding) {
+  CarServer_Response content = CarServer_Response_init_default;
+  content.which_response_msg = CarServer_Response_vehicleData_tag;
+  content.response_msg.vehicleData.has_charge_schedule_state = true;
+  auto &state = content.response_msg.vehicleData.charge_schedule_state;
+  state.which_optional_charge_schedule_window = CarServer_ChargeScheduleState_charge_schedule_window_tag;
+  auto &window = state.optional_charge_schedule_window.charge_schedule_window;
+  window.enabled = true;
+  window.end_time = 480;
+  pb_byte_t payload[256];
+  size_t length = sizeof(payload);
+  if (TeslaBLE::pb_encode_fields(payload, &length, CarServer_Response_fields, &content) != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+  std::vector<pb_byte_t> out(payload, payload + length);
+  if (padding > 0) {
+    // field 1000, length-delimited
+    out.push_back(0xC2);
+    out.push_back(0x3E);
+    out.push_back(static_cast<pb_byte_t>(0x80 | (padding & 0x7F)));
+    out.push_back(static_cast<pb_byte_t>(padding >> 7));
+    out.insert(out.end(), padding, 'x');
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(EncryptedResponseTest, OnlyVehicleDataRequestsOfferCompression) {
+  OperationOutcome outcome = OperationOutcome::FAILED;
+  auto command = send_climate_command(&outcome);
+  ASSERT_FALSE(command.empty());
+  EXPECT_EQ(frame_flags(*helper_, command), 0x02u);
+
+  std::array<pb_byte_t, 1200> buffer{};
+  size_t length = buffer.size();
+  ASSERT_EQ(helper_->build_car_server_get_vehicle_data_message(buffer.data(), &length,
+                                                               CarServer_GetVehicleData_getDriveState_tag),
+            TeslaBLE_Status_E_OK);
+  EXPECT_EQ(frame_flags(*helper_, std::vector<uint8_t>(buffer.begin(), buffer.begin() + length)), 0x12u);
+}
+
+class CompressedResponseTest : public EncryptedResponseTest {
+ protected:
+  // Returns whether the charge schedule callback ran with the sent values.
+  bool deliver(const std::vector<pb_byte_t> &body, uint32_t extra_flags, uint32_t flipped_flags = 0) {
+    bool delivered = false;
+    vehicle_->set_charge_schedule_state_callback([&](const CarServer_ChargeScheduleState &state) {
+      delivered = state.which_optional_charge_schedule_window &&
+                  state.optional_charge_schedule_window.charge_schedule_window.end_time == 480;
+    });
+    vehicle_->charge_schedule_state_poll();
+    vehicle_->loop();
+    vehicle_->loop();
+    const auto &writes = mock_ble_->get_written_data();
+    if (writes.size() != 1U) {
+      ADD_FAILURE() << "expected one request, got " << writes.size();
+      return false;
+    }
+    auto response = make_encrypted_response(
+        *helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201, writes.front(), body.data(), body.size(), {},
+        UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE, true, extra_flags, flipped_flags);
+    EXPECT_FALSE(response.empty());
+    vehicle_->on_rx_data(response);
+    vehicle_->loop();
+    return delivered;
+  }
+};
+
+TEST_F(CompressedResponseTest, CompressedReplyIsInflated) {
+  const auto plain = schedule_reply(300);
+  EXPECT_TRUE(deliver(deflate_zlib(plain.data(), plain.size()), 0x08));
+}
+
+TEST_F(CompressedResponseTest, InflatedReplyMayExceedTheFixedPayloadBuffer) {
+  const auto plain = schedule_reply(2000);
+  ASSERT_GT(plain.size(), 512u);
+  EXPECT_TRUE(deliver(deflate_zlib(plain.data(), plain.size()), 0x08));
+}
+
+TEST_F(CompressedResponseTest, UncompressedReplyStillWorks) { EXPECT_TRUE(deliver(schedule_reply(0), 0)); }
+
+TEST_F(CompressedResponseTest, TruncatedStreamIsRejected) {
+  const auto plain = schedule_reply(100);
+  auto body = deflate_zlib(plain.data(), plain.size());
+  body.resize(body.size() - 3);
+  EXPECT_FALSE(deliver(body, 0x08));
+}
+
+TEST_F(CompressedResponseTest, TrailingBytesAfterStreamAreRejected) {
+  const auto plain = schedule_reply(100);
+  auto body = deflate_zlib(plain.data(), plain.size());
+  body.push_back(0x00);
+  EXPECT_FALSE(deliver(body, 0x08));
+}
+
+// The compressed bit is covered by the response authentication: setting or
+// clearing it after encryption must make the reply fail verification.
+// Compressed body, so without verification it would inflate and be delivered.
+TEST_F(CompressedResponseTest, CompressedFlagAddedAfterEncryptionIsRejected) {
+  const auto plain = schedule_reply(100);
+  EXPECT_FALSE(deliver(deflate_zlib(plain.data(), plain.size()), 0, TeslaBLE::FLAG_MASK_COMPRESSED_ZLIB));
+}
+
+// Plain body, so only failed verification (not a parse error) can stop it.
+TEST_F(CompressedResponseTest, CompressedFlagRemovedAfterEncryptionIsRejected) {
+  EXPECT_FALSE(deliver(schedule_reply(100), TeslaBLE::FLAG_MASK_COMPRESSED_ZLIB, TeslaBLE::FLAG_MASK_COMPRESSED_ZLIB));
+}
+
+TEST_F(CompressedResponseTest, OversizedInflationIsRejected) {
+  const auto plain = schedule_reply(6000);
+  EXPECT_FALSE(deliver(deflate_zlib(plain.data(), plain.size()), 0x08));
+}
+#endif
+
 TEST_F(EncryptedResponseTest, ResponseWithMismatchedCounterIsRejected) {
   OperationOutcome outcome = OperationOutcome::FAILED;
   auto request = send_climate_command(&outcome);
@@ -574,6 +713,47 @@ TEST_F(EncryptedResponseTest, VcsecCommandCompletesWithDelayedEncryptedResponse)
   EXPECT_TRUE(completed) << "Encrypted VCSEC response should complete the command";
   EXPECT_TRUE(success);
   EXPECT_EQ(mock_ble_->get_written_data().size(), 1U);
+}
+
+// Compression only applies to infotainment vehicle data: a VCSEC reply that
+// carries the compressed bit is processed as-is, with or without zlib.
+TEST_F(EncryptedResponseTest, CompressedFlagIsIgnoredOnVcsecReplies) {
+  bool completed = false;
+  bool success = false;
+  TeslaBLE::TestHelpers::send_command_bool(
+      *vehicle_, UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY, "Lock",
+      [](Client *client, uint8_t *buff, size_t *len) {
+        return client->build_vcsec_action_message(VCSEC_RKEAction_E_RKE_ACTION_LOCK, buff, len);
+      },
+      [&](bool ok) {
+        completed = true;
+        success = ok;
+      });
+
+  vehicle_->loop();
+  vehicle_->loop();
+
+  const auto &writes = mock_ble_->get_written_data();
+  ASSERT_EQ(writes.size(), 1U);
+
+  VCSEC_FromVCSECMessage content = VCSEC_FromVCSECMessage_init_default;
+  content.which_sub_message = VCSEC_FromVCSECMessage_commandStatus_tag;
+  content.sub_message.commandStatus.operationStatus = VCSEC_OperationStatus_E_OPERATIONSTATUS_OK;
+  pb_byte_t payload[256];
+  size_t payload_length = sizeof(payload);
+  ASSERT_EQ(TeslaBLE::pb_encode_fields(payload, &payload_length, VCSEC_FromVCSECMessage_fields, &content),
+            TeslaBLE_Status_E_OK);
+
+  auto response = make_encrypted_response(
+      *helper_, UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY, 101, writes.front(), payload, payload_length, {},
+      UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE, true, TeslaBLE::FLAG_MASK_COMPRESSED_ZLIB);
+  ASSERT_FALSE(response.empty());
+
+  vehicle_->on_rx_data(response);
+  vehicle_->loop();
+
+  EXPECT_TRUE(completed) << "A VCSEC reply with the compressed bit should be handled uncompressed";
+  EXPECT_TRUE(success);
 }
 
 TEST_F(EncryptedResponseTest, EmptyEncryptedVcsecResponseCompletesActions) {

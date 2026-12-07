@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 6.7.0
+
+### Added
+
+- Infotainment replies can be zlib-compressed, which avoids
+  `RESPONSE_MTU_EXCEEDED` on larger responses (#142).
+
 ## 6.6.1
 
 ### Fixed

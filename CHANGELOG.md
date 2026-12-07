@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- A `RESPONSE_MTU_EXCEEDED` fault with no payload now fails the in-flight command
+  once, even when its authentication tag does not verify. It used to be dropped,
+  and the command was resent until the retries ran out.
+
 ## 6.6.0
 
 Crypto now goes through the PSA Crypto API, so the library builds on Mbed TLS

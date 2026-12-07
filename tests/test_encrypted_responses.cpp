@@ -825,17 +825,20 @@ TEST_F(EncryptedResponseTest, CorrelatedChargeReportFiresOncePerRequest) {
   EXPECT_EQ(reports, 2) << "A second authenticated frame for the same request is not a new report";
 }
 
-TEST_F(EncryptedResponseTest, AuthenticatedMtuFaultWithoutPayloadFailsCommand) {
+// The car's MTU fault has no payload, and its tag does not verify against the request. Here the tag is
+// signed with counter 202 while the message reports 201, so it cannot verify.
+TEST_F(EncryptedResponseTest, MtuFaultWithoutPayloadFailsCommandWhenTagDoesNotVerify) {
   OperationOutcome outcome = OperationOutcome::SUCCESS;
   auto request = send_climate_command(&outcome);
   ASSERT_FALSE(request.empty());
   const pb_byte_t no_payload[1] = {0};
-  auto response =
-      make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201, request, no_payload, 0, {},
-                              UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED, false);
+  const auto mtu_fault = UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED;
+  auto response = make_encrypted_response(*helper_, UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 201, request,
+                                          no_payload, 0, 202, mtu_fault, false);
   ASSERT_FALSE(response.empty());
   vehicle_->on_rx_data(response);
   vehicle_->loop();
-  EXPECT_TRUE(vehicle_->get_command_queue_for_testing().empty()) << "The authenticated fault answers the request";
+  EXPECT_TRUE(vehicle_->get_command_queue_for_testing().empty())
+      << "The MTU fault answers the request; nothing is resent";
   EXPECT_EQ(outcome, OperationOutcome::FAILED);
 }

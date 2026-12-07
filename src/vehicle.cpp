@@ -987,19 +987,24 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
   if (msg.which_sub_sigData == UniversalMessage_RoutableMessage_signature_data_tag &&
       msg.sub_sigData.signature_data.which_sig_type == Signatures_SignatureData_AES_GCM_Response_data_tag) {
     auto *peer = context ? client_->get_peer(context->domain) : nullptr;
+    const auto fault = msg.has_signedMessageStatus ? msg.signedMessageStatus.signed_message_fault
+                                                   : UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE;
+    // The car's MTU fault may omit the payload field. Its tag covers the fault,
+    // so verify it over an empty payload; other payload-less replies stay dropped.
+    const bool has_payload = msg.which_payload == UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag;
     if (!peer || !peer->is_initialized() || context->hash_length == 0 ||
-        msg.which_payload != UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag) {
+        (!has_payload && fault != UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED)) {
       return;
     }
+    const pb_byte_t no_payload[1] = {0};
+    const pb_byte_t *ciphertext = has_payload ? msg.payload.protobuf_message_as_bytes.bytes : no_payload;
+    const size_t ciphertext_length = has_payload ? msg.payload.protobuf_message_as_bytes.size : 0;
     const auto &signature = msg.sub_sigData.signature_data.sig_type.AES_GCM_Response_data;
     UniversalMessage_RoutableMessage_protobuf_message_as_bytes_t plaintext{};
     size_t length = 0;
-    const auto fault = msg.has_signedMessageStatus ? msg.signedMessageStatus.signed_message_fault
-                                                   : UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE;
-    if (peer->decrypt_response(msg.payload.protobuf_message_as_bytes.bytes, msg.payload.protobuf_message_as_bytes.size,
-                               signature.nonce, signature.tag, context->hash.data(), context->hash_length, msg.flags,
-                               fault, signature.counter, plaintext.bytes, sizeof(plaintext.bytes),
-                               &length) != TeslaBLE_Status_E_OK ||
+    if (peer->decrypt_response(ciphertext, ciphertext_length, signature.nonce, signature.tag, context->hash.data(),
+                               context->hash_length, msg.flags, fault, signature.counter, plaintext.bytes,
+                               sizeof(plaintext.bytes), &length) != TeslaBLE_Status_E_OK ||
         !context->responses.add(signature.counter)) {
       return;
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 6.6.1
+
 ### Fixed
 
 - A `RESPONSE_MTU_EXCEEDED` fault with no payload now fails the in-flight command

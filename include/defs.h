@@ -24,9 +24,15 @@ LogCallback get_log_callback();
 void log_internal(LogLevel level, const char *tag, int line, const char *format, ...)
     __attribute__((format(printf, 4, 5)));
 
-// RoutableMessage.flags bits not in the published universal_message.proto
-// (see teslamotors/vehicle-command#547). The client sets SUPPORTS, the car sets
-// COMPRESSED on a reply whose decrypted payload is a zlib stream.
+// RoutableMessage.flags bits for zlib-compressed vehicle data replies.
+// Not part of Tesla's published protocol: vehicle-command's protocol.md and
+// universal_message.proto (checked at 0a582da430) define only FLAG_USER_COMMAND
+// (bit 0) and FLAG_ENCRYPT_RESPONSE (bit 1). The evidence for these two bits is
+// field reports in teslamotors/vehicle-command#547 and #472, plus a Model 3
+// tested with this library. The client sets SUPPORTS on GetVehicleData requests
+// only; the car may then set COMPRESSED on a reply, whose decrypted payload is a
+// zlib stream. A reply's flags are part of its authenticated metadata, so the
+// bit is only acted on after AES-GCM verification, and only for infotainment.
 inline constexpr uint32_t FLAG_MASK_COMPRESSED_ZLIB = 1U << 3;
 inline constexpr uint32_t FLAG_MASK_SUPPORTS_COMPRESSION_ZLIB = 1U << 4;
 inline constexpr size_t MAX_INFLATED_RESPONSE_SIZE = 4096;

@@ -320,11 +320,12 @@ bool SimulatedVehicle::apply_vcsec_action_(const std::vector<pb_byte_t> &payload
         return move == VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE ||
                move == VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_OPEN ||
                move == VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_CLOSE ||
-               move == VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_MOVE;
+               move == VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_MOVE ||
+               move == VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_STOP;
       };
       if (!valid(closure.frontDriverDoor) || !valid(closure.frontTrunk) || !valid(closure.rearTrunk) ||
-          !valid(closure.chargePort) || closure.frontPassengerDoor || closure.rearDriverDoor ||
-          closure.rearPassengerDoor || closure.tonneau) {
+          !valid(closure.chargePort) || !valid(closure.tonneau) || closure.frontPassengerDoor ||
+          closure.rearDriverDoor || closure.rearPassengerDoor) {
         return false;
       }
       auto apply = [](VCSEC_ClosureMoveType_E move, bool &open) {
@@ -337,10 +338,13 @@ bool SimulatedVehicle::apply_vcsec_action_(const std::vector<pb_byte_t> &payload
       }
       apply(closure.frontTrunk, front_trunk_open_);
       apply(closure.rearTrunk, rear_trunk_open_);
+      bool tonneau_open = false;
+      apply(closure.tonneau, tonneau_open);
       bool charge_port = charge_port_open_;
       apply(closure.chargePort, charge_port);
       set_charge_port_door_open(charge_port);
-      return closure.frontDriverDoor || closure.frontTrunk || closure.rearTrunk || closure.chargePort;
+      return closure.frontDriverDoor || closure.frontTrunk || closure.rearTrunk || closure.chargePort ||
+             closure.tonneau;
     }
     default:
       return false;

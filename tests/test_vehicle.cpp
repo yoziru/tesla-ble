@@ -547,6 +547,7 @@ TEST_F(VehicleTest, PollAndChargingCommandResponsesStaySerialized) {
   vehicle_->set_connected(true);
   vehicle_->set_awake(true);
   vehicle_->vcsec_poll();
+  vehicle_->loop();
   int charging_limit = 80;
   TeslaBLE::OperationOutcome charging_outcome = TeslaBLE::OperationOutcome::FAILED;
   vehicle_->send_command_result(
@@ -3521,4 +3522,25 @@ TEST_F(VehicleInternalTest, CorrelatedChargeReportsIgnoreUnauthenticatedReplies)
   vehicle_->loop();
   EXPECT_EQ(reports, 0);
   EXPECT_GT(ordinary_reports, 0);
+}
+
+TEST_F(VehicleTest, UserCommandDropsUnsentPolls) {
+  vehicle_->set_connected(true);
+  vehicle_->set_sleep_state(TeslaBLE::SleepState::AWAKE);
+  int skipped = 0;
+  vehicle_->send_command_result(
+      UniversalMessage_Domain_DOMAIN_INFOTAINMENT, "Charge State Poll", [](Client *, uint8_t *, size_t *) { return 0; },
+      [&](TeslaBLE::OperationResult result) {
+        if (result.is_skipped()) {
+          ++skipped;
+        }
+      },
+      TeslaBLE::WakePolicy::NO_WAKE_SKIP);
+  vehicle_->closures_state_poll(TeslaBLE::WakePolicy::NO_WAKE_SKIP);
+  vehicle_->lock([](TeslaBLE::OperationResult) {});
+
+  auto &queue = vehicle_->get_command_queue_for_testing();
+  ASSERT_EQ(queue.size(), 1u);
+  EXPECT_EQ(queue.front()->name, "Lock");
+  EXPECT_EQ(skipped, 1);
 }

@@ -470,6 +470,7 @@ Persistent storage for keys and sessions. Subclass and implement:
       .def("set_key_not_paired_callback", &TeslaBLE::Vehicle::set_key_not_paired_callback)
       .def_property_readonly("is_connected", &TeslaBLE::Vehicle::is_connected)
       .def_property_readonly("has_private_key", &TeslaBLE::Vehicle::has_private_key)
+      .def("drop_queued_polls", &TeslaBLE::Vehicle::drop_queued_polls)
       .def_property_readonly("pending_command_count", &TeslaBLE::Vehicle::pending_command_count)
       .def("set_awake", &TeslaBLE::Vehicle::set_awake)
       .def("set_sleep_state", &TeslaBLE::Vehicle::set_sleep_state)
@@ -592,6 +593,28 @@ Persistent storage for keys and sessions. Subclass and implement:
       .def(
           "open_frunk",
           [](TeslaBLE::Vehicle &self, const py::object &callback) { self.open_frunk(wrap_result_callback(callback)); },
+          py::arg("on_complete") = py::none())
+      .def(
+          "close_frunk",
+          [](TeslaBLE::Vehicle &self, const py::object &callback) { self.close_frunk(wrap_result_callback(callback)); },
+          py::arg("on_complete") = py::none())
+      .def(
+          "stop_frunk",
+          [](TeslaBLE::Vehicle &self, const py::object &callback) { self.stop_frunk(wrap_result_callback(callback)); },
+          py::arg("on_complete") = py::none())
+      .def(
+          "open_tonneau",
+          [](TeslaBLE::Vehicle &self, const py::object &callback) { self.open_tonneau(wrap_result_callback(callback)); },
+          py::arg("on_complete") = py::none())
+      .def(
+          "close_tonneau",
+          [](TeslaBLE::Vehicle &self, const py::object &callback) {
+            self.close_tonneau(wrap_result_callback(callback));
+          },
+          py::arg("on_complete") = py::none())
+      .def(
+          "stop_tonneau",
+          [](TeslaBLE::Vehicle &self, const py::object &callback) { self.stop_tonneau(wrap_result_callback(callback)); },
           py::arg("on_complete") = py::none())
       .def(
           "open_charge_port",

@@ -40,6 +40,12 @@ vehicle credentials, pairing evidence and host-owned last-known telemetry.
 means the protocol completion condition was received, not that refreshed
 telemetry proves the requested state. A lost reply can leave an unknown outcome
 even after retries; retries reuse the encoded request within the same session.
+`close_frunk` and `stop_frunk` send `CLOSE` and `STOP` on `frontTrunk` for a
+powered frunk. `open_frunk` is unchanged. `open_tonneau`, `close_tonneau`, and
+`stop_tonneau` send `OPEN`, `CLOSE`, and `STOP` on `tonneau`, matching
+vehicle-command. Other vehicles ignore those fields. A user command skips
+status polls that have not been sent. The request already on the wire is left
+to finish.
 Command names are diagnostic labels, not authentication or refresh policy.
 
 `set_seat_climate()` sends one heat/cool request; the car handles exclusivity.

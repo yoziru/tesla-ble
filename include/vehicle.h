@@ -310,6 +310,13 @@ class Vehicle {
   void open_trunk(Command::OperationResultCallback on_complete = nullptr);
   void close_trunk(Command::OperationResultCallback on_complete = nullptr);
   void open_frunk(Command::OperationResultCallback on_complete = nullptr);
+  // Close and stop are for a powered frunk (Cybertruck). Other cars ignore them.
+  void close_frunk(Command::OperationResultCallback on_complete = nullptr);
+  void stop_frunk(Command::OperationResultCallback on_complete = nullptr);
+  // Cybertruck tonneau (the bed cover). No effect on other vehicles.
+  void open_tonneau(Command::OperationResultCallback on_complete = nullptr);
+  void close_tonneau(Command::OperationResultCallback on_complete = nullptr);
+  void stop_tonneau(Command::OperationResultCallback on_complete = nullptr);
   void open_charge_port(Command::OperationResultCallback on_complete = nullptr);
   void close_charge_port(Command::OperationResultCallback on_complete = nullptr);
   void unlatch_driver_door(Command::OperationResultCallback on_complete = nullptr);
@@ -381,6 +388,11 @@ class Vehicle {
   // Pending commands, including the current command and deferred state refreshes.
   // Hosts can use this to avoid disconnecting while work is in flight.
   size_t pending_command_count() const;
+
+  // Drop status polls that have not been sent. vehicle-command's Send waits for
+  // the one in-flight reply and does not queue another request behind it.
+  // A command already on the wire stays; the polls sitting behind it are skipped.
+  void drop_queued_polls();
 
   void set_awake(bool awake) { sleep_state_ = awake ? SleepState::AWAKE : SleepState::ASLEEP; }
   void set_sleep_state(SleepState state) { sleep_state_ = state; }

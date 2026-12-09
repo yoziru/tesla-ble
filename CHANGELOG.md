@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Fixed
+
+- `ERROR_TIME_EXPIRED` refreshes that domain's session clock and signs the
+  in-flight command once, even when the fault's request UUID or routing
+  address does not match. Session info attached to the fault is applied and
+  the command is signed again immediately. A handshake that does not answer
+  within 3 seconds ends the command, instead of resending the expired
+  ciphertext or the session request for the full retry budget. A second
+  fault, after the new signature has been sent, ends the command. A
+  duplicate while that refresh is still in progress does not use up the
+  retry. A fault from another domain does not cancel a VCSEC command; an
+  infotainment reply still accepts the fault. A reply that is merely slow is
+  not treated as expiry: the car checks `expires_at` when it accepts the
+  request. Incoming reply bytes postpone the resend, matching
+  vehicle-command's inter-chunk receive timeout.
+- A command that receives no reply bytes is resent once, then ends. That
+  matches vehicle-command: a wait timeout may have succeeded, so `ShouldRetry`
+  is false, and BLE only discards a partial buffer after a one-second gap
+  between chunks. Chunks of a reply still postpone the wait.
+- Authenticated requests are given a 10-second lifetime. vehicle-command's
+  5-second default applies only when the caller sets no deadline;
+  `session.authorize` otherwise uses the full context deadline. This client
+  signs before the asynchronous BLE flush, so the lifetime covers that delay.
+- A signed-message fault is handled even when `operation_status` is left
+  unset, matching `protocol.GetError`.
+- Warning and error lines for these faults include the VIN's last six
+  characters, so two cars in one process can be told apart.
+
 ## 6.7.0
 
 ### Added

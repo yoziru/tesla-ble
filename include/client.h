@@ -97,6 +97,7 @@ class Client {
 
   // Configuration methods
   void set_vin(const std::string &vin);
+  const std::string &vin() const { return vin_; }
   void set_connection_id(const pb_byte_t connection_id[16]);
   void generate_connection_id();
 

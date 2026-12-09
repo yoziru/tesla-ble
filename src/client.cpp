@@ -39,10 +39,13 @@
 #include <vector>
 
 namespace {
-// Per-message expiry in seconds (protocol anti-replay window).
-// Must be long enough for BLE transmission + clock drift between
-// ESP32 and vehicle, but short enough to limit replay attacks.
-constexpr int EXPIRES_AT_SECONDS = 5;
+// Lifetime passed to the signer (vehicle-command session.authorize).
+// The 5s default applies only when the caller sets no context deadline;
+// otherwise authorize uses the full deadline. This client has no per-command
+// deadline, and the signature is built before the asynchronous BLE flush, so
+// the lifetime has to cover that delay. The car checks expires_at when it
+// accepts the request, not when the reply finishes.
+constexpr int EXPIRES_AT_SECONDS = 10;
 
 // Extra RoutableMessage flags for GetVehicleData requests: offer zlib-compressed
 // replies only when this build can inflate them.

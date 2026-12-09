@@ -326,9 +326,17 @@ void TeslaBLE::Vehicle::process_authenticating_command_(const std::shared_ptr<Co
 void TeslaBLE::Vehicle::process_auth_response_waiting_command_(const std::shared_ptr<Command> &command) {
   auto now = std::chrono::steady_clock::now();
   // Resend fresh session challenges unchanged; renew expired challenges without extending the overall wait.
+  // A clock refresh is one new session, not the full auth budget. Waiting
+  // out ten resends is the ~19s hold after ERROR_TIME_EXPIRED.
+  if (command->time_expired_recovery && now - command->last_tx_at > std::chrono::seconds(3)) {
+    LOG_ERROR("[%s] %s: session refresh did not finish; not retrying", vehicle_label_().c_str(), command->name.c_str());
+    mark_command_failed_(command, CommandError::time_expired(command->name));
+    return;
+  }
+  const uint8_t max_auth_resends = command->time_expired_recovery ? 1 : MAX_AUTH_RESENDS;
   if (command->current_auth_domain == command->auth_request_domain &&
       command->current_auth_domain != UniversalMessage_Domain_DOMAIN_BROADCAST && !command->auth_request.empty() &&
-      command->auth_resends < MAX_AUTH_RESENDS && now - command->auth_resend_at >= TRANSPORT_RETRY_INTERVAL) {
+      command->auth_resends < max_auth_resends && now - command->auth_resend_at >= TRANSPORT_RETRY_INTERVAL) {
     if (now - request_.sent_at >= CLOCK_SYNC_MAX_LATENCY) {
       std::array<uint8_t, UniversalMessage_RoutableMessage_size + FRAME_HEADER_SIZE> buffer{};
       size_t length = buffer.size();
@@ -532,8 +540,20 @@ void TeslaBLE::Vehicle::initiate_wake_sequence_(const std::shared_ptr<Command> &
 }
 
 void TeslaBLE::Vehicle::retry_command(const std::shared_ptr<Command> &command) {
+  // vehicle-command's trySend treats a wait timeout as PossibleSuccess, so
+  // ShouldRetry is false and the command is not retransmitted. BLE only drops
+  // a partial buffer when the gap between chunks exceeds one second; it does
+  // not resend the command. One identical resend covers a lost notification.
+  // A second silence ends the command. Bytes of a reply postpone this (see
+  // on_rx_data), so a long Drive State transfer is not cut off. Auth and wake
+  // use the same function but are not in WAITING_FOR_RESPONSE.
+  if (command->state == CommandState::WAITING_FOR_RESPONSE && command->response_resent) {
+    LOG_ERROR("[%s] %s: no reply after one resend; not retrying", vehicle_label_().c_str(), command->name.c_str());
+    mark_command_failed_(command, CommandError::max_retries_exceeded(command->name, command->request_accepted));
+    return;
+  }
   if (command->retry_count >= MAX_RETRIES) {
-    LOG_ERROR("Max retries exceeded for command: %s", command->name.c_str());
+    LOG_ERROR("[%s] Max retries exceeded for command: %s", vehicle_label_().c_str(), command->name.c_str());
     mark_command_failed_(command, CommandError::max_retries_exceeded(command->name, command->request_accepted));
     return;
   }
@@ -565,7 +585,8 @@ void TeslaBLE::Vehicle::retry_command(const std::shared_ptr<Command> &command) {
     return;
   switch (command->state) {
     case CommandState::WAITING_FOR_RESPONSE:
-      // No reply in time, session unchanged: send the same message again
+      // No reply in time, session unchanged: send the same message again, once.
+      command->response_resent = true;
       command->state = CommandState::READY;
       command->resend_encoded = true;
       break;
@@ -593,6 +614,10 @@ void TeslaBLE::Vehicle::process_ready_command_(const std::shared_ptr<Command> &c
     }
     command->encoded_request.assign(buffer.begin(), buffer.begin() + len);
     capture_request_(command->encoded_request, request_);
+    command->response_resent = false;
+    if (command->time_expired_recovery) {
+      command->fresh_signature_sent = true;
+    }
   }
   if (ble_adapter_->write(command->encoded_request)) {
     command->request_accepted = true;
@@ -622,8 +647,8 @@ void TeslaBLE::Vehicle::mark_command_failed_(const std::shared_ptr<Command> &com
   command->state = CommandState::FAILED;
   auto now = std::chrono::steady_clock::now();
   auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - command->started_at);
-  LOG_ERROR("[%s] Command failed after %lld ms: %s (reason: %d)", command->name.c_str(), (long long) duration.count(),
-            error->message().c_str(), static_cast<int>(reason));
+  LOG_ERROR("[%s] %s failed after %lld ms: %s (reason: %d)", vehicle_label_().c_str(), command->name.c_str(),
+            (long long) duration.count(), error->message().c_str(), static_cast<int>(reason));
   finalize_command_(command, OperationResult::failure(std::move(error), reason));
   auto callback = key_not_paired_callback_;
   if (key_not_paired && callback) {
@@ -771,6 +796,12 @@ void TeslaBLE::Vehicle::on_rx_data(const std::vector<uint8_t> &data) {
   if (data.empty()) {
     return;
   }
+  // vehicle-command's BLE rx timeout is the gap between chunks, not time since
+  // the request was queued. A long Drive State reply is still arriving; resending
+  // would replace it. The timer below is last_tx_at, which the response wait uses.
+  if (auto cmd = peek_command_(); cmd && cmd->state == CommandState::WAITING_FOR_RESPONSE) {
+    cmd->last_tx_at = std::chrono::steady_clock::now();
+  }
   if (data.size() >= MAX_RX_BUFFER_SIZE) {
     rx_buffer_.assign(data.end() - MAX_RX_BUFFER_SIZE, data.end());
   } else {
@@ -807,9 +838,10 @@ int Vehicle::get_expected_message_length() {
 void TeslaBLE::Vehicle::process_complete_message() {
   int msg_len = get_expected_message_length();
   if (msg_len <= 0 || std::cmp_greater(msg_len, MAX_MESSAGE_SIZE)) {
-    LOG_ERROR("Invalid message length %d, attempting buffer recovery", msg_len);
+    LOG_ERROR("[%s] Invalid message length %d, attempting buffer recovery", vehicle_label_().c_str(), msg_len);
     if (!attempt_buffer_recovery_(msg_len)) {
-      LOG_WARNING("Buffer recovery found no complete frame, retaining data for fragmented recovery");
+      LOG_WARNING("[%s] Buffer recovery found no complete frame, retaining data for fragmented recovery",
+                  vehicle_label_().c_str());
       if (rx_buffer_.size() > MAX_RETAINED_RX_SIZE) {
         rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.end() - MAX_RETAINED_RX_SIZE);
       }
@@ -820,7 +852,7 @@ void TeslaBLE::Vehicle::process_complete_message() {
   }
 
   if (msg_len <= 0 || std::cmp_greater(msg_len, MAX_MESSAGE_SIZE)) {
-    LOG_WARNING("Buffer recovery produced invalid length %d, clearing buffer", msg_len);
+    LOG_WARNING("[%s] Buffer recovery produced invalid length %d, clearing buffer", vehicle_label_().c_str(), msg_len);
     rx_buffer_.clear();
     recovery_attempted_ = false;
     return;
@@ -835,14 +867,17 @@ void TeslaBLE::Vehicle::process_complete_message() {
   UniversalMessage_RoutableMessage msg = UniversalMessage_RoutableMessage_init_default;
   if (client_->parse_universal_message(msg_data.data(), msg_data.size(), &msg) == 0) {
     LOG_DEBUG("Successfully parsed universal message");
-    log_routable_message(TESLA_LOG_TAG, &msg);
+    const auto label = vehicle_label_();
+    log_routable_message(TESLA_LOG_TAG, &msg, label.c_str());
     message_processor_->queue_message(msg);
     rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.begin() + msg_len);
     recovery_attempted_ = false;
   } else {
-    LOG_ERROR("Failed to parse Universal Message (buffer size: %zu) - attempting buffer recovery", rx_buffer_.size());
+    LOG_ERROR("[%s] Failed to parse Universal Message (buffer size: %zu) - attempting buffer recovery",
+              vehicle_label_().c_str(), rx_buffer_.size());
     if (recovery_attempted_ || !attempt_buffer_recovery_(msg_len)) {
-      LOG_WARNING("Buffer recovery failed after parse error, retaining data for fragmented recovery");
+      LOG_WARNING("[%s] Buffer recovery failed after parse error, retaining data for fragmented recovery",
+                  vehicle_label_().c_str());
       if (rx_buffer_.size() > MAX_RETAINED_RX_SIZE) {
         rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.end() - MAX_RETAINED_RX_SIZE);
       }
@@ -977,6 +1012,22 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
   if (generation != connection_generation_) {
     return;
   }
+  // ERROR_TIME_EXPIRED means this ciphertext's expires_at is already past.
+  // A message that also carries session info has to be applied below: that
+  // payload is the new clock, and dropping it leaves the command in a handshake
+  // that ignores every later reply. A fault with no session info refreshes by
+  // requesting one. A second fault after the new signature ends the command.
+  // A payload-less encrypted non-MTU reply is not that fault: its tag does not
+  // verify, and upstream leaves those replies dropped (#145).
+  const bool encrypted_response =
+      msg.which_sub_sigData == UniversalMessage_RoutableMessage_signature_data_tag &&
+      msg.sub_sigData.signature_data.which_sig_type == Signatures_SignatureData_AES_GCM_Response_data_tag;
+  const bool has_bytes = msg.which_payload == UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag;
+  if (is_time_expired_status_(msg) && msg.which_payload != UniversalMessage_RoutableMessage_session_info_tag &&
+      !(encrypted_response && !has_bytes)) {
+    handle_time_expired_fault_(msg);
+    return;
+  }
   auto *context = response_context_(msg);
   const auto domain = context ? context->domain
                               : (msg.has_from_destination && msg.from_destination.which_sub_destination ==
@@ -990,11 +1041,24 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
                               domain == UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY && msg.request_uuid.size == 0;
   const bool matches_request = context == &request_ || legacy_pairing;
   if (msg.which_payload == UniversalMessage_RoutableMessage_session_info_tag) {
+    const bool time_expired = is_time_expired_status_(msg);
     if (!context) {
+      if (time_expired) {
+        handle_time_expired_fault_(msg);
+      }
       return;
     }
     const bool pending = cmd && (cmd->awaiting_response() || cmd->state == CommandState::AUTH_RESPONSE_WAITING);
     if (!handle_session_info_message_(msg, *context) || generation != connection_generation_) {
+      if (time_expired && peek_command_() == cmd) {
+        handle_time_expired_fault_(msg);
+      }
+      return;
+    }
+    if (time_expired && cmd && peek_command_() == cmd) {
+      // The car included a usable clock with the fault. Sign with it now
+      // instead of resetting the session and waiting out another handshake.
+      accept_refreshed_clock_(cmd, domain);
       return;
     }
     bool has_session_error = false;
@@ -1045,12 +1109,13 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
         length > 0) {
 #ifdef TESLABLE_HAS_ZLIB
       if (!inflate_zlib(plaintext.bytes, length, inflated)) {
-        LOG_ERROR("Failed to inflate compressed vehicle data reply (%zu bytes)", length);
+        LOG_ERROR("[%s] Failed to inflate compressed vehicle data reply (%zu bytes)", vehicle_label_().c_str(), length);
         return;
       }
       LOG_DEBUG("Inflated compressed vehicle data reply: %zu -> %zu bytes", length, inflated.size());
 #else
-      LOG_ERROR("Compressed vehicle data reply but built without zlib (%zu bytes)", length);
+      LOG_ERROR("[%s] Compressed vehicle data reply but built without zlib (%zu bytes)", vehicle_label_().c_str(),
+                length);
       return;
 #endif
     }
@@ -1076,8 +1141,8 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
     }
   } else if (msg.has_signedMessageStatus &&
              msg.signedMessageStatus.operation_status == UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR) {
-    LOG_WARNING("Dropped unmatched signed message error %s: reply request_uuid=%s, in-flight request_uuid=%s",
-                message_fault_to_string(msg.signedMessageStatus.signed_message_fault),
+    LOG_WARNING("[%s] Dropped unmatched signed message error %s: reply request_uuid=%s, in-flight request_uuid=%s",
+                vehicle_label_().c_str(), message_fault_to_string(msg.signedMessageStatus.signed_message_fault),
                 msg.request_uuid.size ? format_hex(msg.request_uuid.bytes, msg.request_uuid.size).c_str() : "none",
                 request_.active ? format_hex(request_.uuid.data(), request_.uuid.size()).c_str() : "none");
     return;
@@ -2234,15 +2299,129 @@ void TeslaBLE::Vehicle::regenerate_key(const Command::OperationResultCallback &o
   }
 }
 
+std::string TeslaBLE::Vehicle::vehicle_label_() const {
+  std::string vin = client_ ? client_->vin() : std::string{};
+  if (vin.size() >= 6) {
+    return vin.substr(vin.size() - 6);
+  }
+  if (!vin.empty()) {
+    return vin;
+  }
+  return "vehicle";
+}
+
+bool TeslaBLE::Vehicle::is_time_expired_status_(const UniversalMessage_RoutableMessage &msg) const {
+  // The car often sends this fault together with session info so the client can
+  // resync its clock (vehicle-command does the same). It also sets the fault
+  // even when operation_status is left unset. Either shape is the expiry.
+  return msg.has_signedMessageStatus && msg.signedMessageStatus.signed_message_fault ==
+                                            UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_TIME_EXPIRED;
+}
+
+void TeslaBLE::Vehicle::recover_time_expired_(const std::shared_ptr<Command> &command, UniversalMessage_Domain domain) {
+  const auto label = vehicle_label_();
+  if (command->fresh_signature_sent) {
+    LOG_ERROR("[%s] %s: ERROR_TIME_EXPIRED after a fresh signature; not retrying", label.c_str(),
+              command->name.c_str());
+    mark_command_failed_(command, CommandError::time_expired(command->name));
+    return;
+  }
+  if (command->time_expired_recovery) {
+    LOG_DEBUG("[%s] %s: duplicate ERROR_TIME_EXPIRED while the session clock is refreshing", label.c_str(),
+              command->name.c_str());
+    return;
+  }
+  command->time_expired_recovery = true;
+  LOG_WARNING("[%s] %s: ERROR_TIME_EXPIRED; refreshing the session clock and signing once more", label.c_str(),
+              command->name.c_str());
+  if (auto *peer = client_->get_peer(domain)) {
+    peer->reset();
+  }
+  clear_requests_();
+  command->encoded_request.clear();
+  command->resend_encoded = false;
+  command->auth_request.clear();
+  command->auth_resends = 0;
+  command->state = CommandState::IDLE;
+  command->retry_count = 0;
+  command->next_retry_delay = std::chrono::milliseconds(0);
+  command->next_retry_time = {};
+}
+
+void TeslaBLE::Vehicle::handle_time_expired_fault_(const UniversalMessage_RoutableMessage &msg) {
+  const auto label = vehicle_label_();
+  auto inflight = peek_command_();
+  const bool in_flight =
+      inflight && (inflight->awaiting_response() || inflight->state == CommandState::AUTH_RESPONSE_WAITING);
+  if (!in_flight) {
+    if (inflight && inflight->time_expired_recovery && !inflight->fresh_signature_sent) {
+      LOG_DEBUG("[%s] %s: duplicate ERROR_TIME_EXPIRED while the session clock is refreshing", label.c_str(),
+                inflight->name.c_str());
+      return;
+    }
+    LOG_WARNING("[%s] Dropped ERROR_TIME_EXPIRED with no command in flight", label.c_str());
+    return;
+  }
+  auto fault_domain = UniversalMessage_Domain_DOMAIN_BROADCAST;
+  if (msg.has_from_destination &&
+      msg.from_destination.which_sub_destination == UniversalMessage_Destination_domain_tag) {
+    fault_domain = msg.from_destination.sub_destination.domain;
+  }
+  auto expected =
+      inflight->state == CommandState::AUTH_RESPONSE_WAITING ? inflight->current_auth_domain : inflight->domain;
+  if (expected == UniversalMessage_Domain_DOMAIN_BROADCAST) {
+    expected = UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY;
+  }
+  // A reply waiting on infotainment can be rejected by either domain. A VCSEC
+  // command still ignores an infotainment fault, so a stale poll error cannot
+  // cancel a lock.
+  const bool infotainment_reply = inflight->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT &&
+                                  inflight->state != CommandState::AUTH_RESPONSE_WAITING;
+  if (fault_domain != UniversalMessage_Domain_DOMAIN_BROADCAST && fault_domain != expected && !infotainment_reply) {
+    LOG_WARNING("[%s] Dropped ERROR_TIME_EXPIRED from %s while %s (%s) is in flight", label.c_str(),
+                domain_to_string(fault_domain), inflight->name.c_str(), domain_to_string(expected));
+    return;
+  }
+  recover_time_expired_(inflight, expected);
+}
+
+void TeslaBLE::Vehicle::accept_refreshed_clock_(const std::shared_ptr<Command> &command,
+                                                UniversalMessage_Domain domain) {
+  const auto label = vehicle_label_();
+  if (command->fresh_signature_sent) {
+    LOG_ERROR("[%s] %s: ERROR_TIME_EXPIRED after a fresh signature; not retrying", label.c_str(),
+              command->name.c_str());
+    mark_command_failed_(command, CommandError::time_expired(command->name));
+    return;
+  }
+  command->time_expired_recovery = true;
+  LOG_WARNING("[%s] %s: ERROR_TIME_EXPIRED; signing once more with the refreshed session clock", label.c_str(),
+              command->name.c_str());
+  clear_requests_();
+  command->encoded_request.clear();
+  command->resend_encoded = false;
+  command->retry_count = 0;
+  command->next_retry_delay = std::chrono::milliseconds(0);
+  command->next_retry_time = {};
+  if (command->state == CommandState::AUTH_RESPONSE_WAITING) {
+    handle_authentication_response_(domain, true);
+    return;
+  }
+  command->state = CommandState::READY;
+}
+
 void TeslaBLE::Vehicle::handle_signed_message_error_(const UniversalMessage_RoutableMessage &msg,
                                                      UniversalMessage_Domain domain, bool &has_session_error,
                                                      bool session_updated) {
-  if (msg.signedMessageStatus.operation_status != UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR) {
+  // vehicle-command GetError uses the fault whenever it is set, before it
+  // looks at operation_status. A fault with operation_status left unset is
+  // still that fault. ERROR/WAIT/OK with no fault is not a signed-message error.
+  auto fault = msg.signedMessageStatus.signed_message_fault;
+  if (fault == UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE) {
     return;
   }
-
-  auto fault = msg.signedMessageStatus.signed_message_fault;
-  LOG_ERROR("Signed message error from %s: %s", domain_to_string(domain), message_fault_to_string(fault));
+  LOG_ERROR("[%s] Signed message error from %s: %s", vehicle_label_().c_str(), domain_to_string(domain),
+            message_fault_to_string(fault));
 
   if (fault == UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_RESPONSE_MTU_EXCEEDED) {
     // The car answered, so the session is fine; resending gets the same fault.
@@ -2253,10 +2432,39 @@ void TeslaBLE::Vehicle::handle_signed_message_error_(const UniversalMessage_Rout
     return;
   }
 
+  if (fault == UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_TIME_EXPIRED) {
+    auto cmd = peek_command_();
+    if (cmd && (cmd->awaiting_response() || cmd->state == CommandState::AUTH_RESPONSE_WAITING)) {
+      if (session_updated) {
+        // This message already carried a new clock. Sign once with it; don't wipe it
+        // and don't spend the identical-resend budget on the expired ciphertext.
+        const auto label = vehicle_label_();
+        if (cmd->fresh_signature_sent || cmd->time_expired_recovery) {
+          LOG_ERROR("[%s] %s: ERROR_TIME_EXPIRED after a fresh signature; not retrying", label.c_str(),
+                    cmd->name.c_str());
+          mark_command_failed_(cmd, CommandError::time_expired(cmd->name));
+        } else {
+          cmd->time_expired_recovery = true;
+          LOG_WARNING("[%s] %s: ERROR_TIME_EXPIRED; signing once more with the refreshed session clock", label.c_str(),
+                      cmd->name.c_str());
+          clear_requests_();
+          cmd->encoded_request.clear();
+          cmd->resend_encoded = false;
+          cmd->state = CommandState::IDLE;
+          cmd->retry_count = 0;
+          cmd->next_retry_delay = std::chrono::milliseconds(0);
+          cmd->next_retry_time = {};
+        }
+      } else {
+        recover_time_expired_(cmd, domain);
+      }
+    }
+    return;
+  }
+
   auto *peer = client_->get_peer(domain);
   if (peer) {
     switch (fault) {
-      case UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_TIME_EXPIRED:
       case UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_INCORRECT_EPOCH:
       case UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_INVALID_TOKEN_OR_COUNTER:
         LOG_INFO("Session sync required for %s (%s) - resetting session", domain_to_string(domain),

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- Saved sessions are no longer reused after a restart; the library asks the car
+  for a new one. The old age check compared the car's clock with Unix time, so a
+  host with the right time rejected every session, and a host without it could
+  load an out-of-date one (#154).
+
 ## 6.7.0
 
 ### Added

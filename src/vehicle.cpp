@@ -70,8 +70,6 @@ Vehicle::Vehicle(const std::shared_ptr<BleAdapter> &ble, const std::shared_ptr<S
     LOG_INFO("No private key found in storage");
   }
 
-  load_session_from_storage_(UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY);
-  load_session_from_storage_(UniversalMessage_Domain_DOMAIN_INFOTAINMENT);
   initialize_rx_buffer();
 }
 
@@ -1394,6 +1392,8 @@ std::string Vehicle::get_session_key_(UniversalMessage_Domain domain) {
   return (domain == UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY) ? "session_vcsec" : "session_infotainment";
 }
 
+// Never read back: the blob does not say when it was saved, so clock_time cannot be brought up to date.
+// Hosts may treat a save as proof that the car accepted the key.
 void TeslaBLE::Vehicle::persist_session_(UniversalMessage_Domain domain,
                                          const UniversalMessage_RoutableMessage_session_info_t &session_info) {
   std::string key = get_session_key_(domain);
@@ -1510,85 +1510,6 @@ void TeslaBLE::Vehicle::clear_stored_session_(UniversalMessage_Domain domain) {
     LOG_INFO("Cleared stored session for %s", domain_to_string(domain));
   } else {
     LOG_WARNING("Failed to clear stored session for %s (may not exist)", domain_to_string(domain));
-  }
-}
-
-void TeslaBLE::Vehicle::load_session_from_storage_(UniversalMessage_Domain domain) {
-  std::string key = get_session_key_(domain);
-
-  std::vector<uint8_t> session_data;
-  if (!storage_adapter_->load(key, session_data)) {
-    LOG_DEBUG("No stored session found for %s", domain_to_string(domain));
-    return;
-  }
-
-  if (session_data.empty()) {
-    LOG_DEBUG("Empty session data for %s", domain_to_string(domain));
-    return;
-  }
-
-  // Create a session_info_t structure for parsing
-  UniversalMessage_RoutableMessage_session_info_t session_info_buffer;
-  if (session_data.size() > sizeof(session_info_buffer.bytes)) {
-    LOG_ERROR("Session data too large for %s: %zu bytes", domain_to_string(domain), session_data.size());
-    return;
-  }
-
-  std::copy_n(session_data.data(), session_data.size(), session_info_buffer.bytes);
-  session_info_buffer.size = session_data.size();
-
-  // Parse the session info
-  Signatures_SessionInfo session_info = Signatures_SessionInfo_init_default;
-  int result = client_->parse_payload_session_info(&session_info_buffer, &session_info);
-  if (result != 0) {
-    LOG_ERROR("Failed to parse stored session info for %s: %d", domain_to_string(domain), result);
-    return;
-  }
-
-  // Validate session status
-  if (session_info.status != Signatures_Session_Info_Status_SESSION_INFO_STATUS_OK) {
-    LOG_WARNING("Stored session for %s has invalid status: %d", domain_to_string(domain),
-                static_cast<int>(session_info.status));
-    return;
-  }
-
-  // Validate session age - reject sessions older than 1 hour to prevent INVALID_SIGNATURE errors
-  // Stale sessions cause crypto failures when vehicle's internal state changes
-  uint32_t current_time = static_cast<uint32_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-  uint32_t session_time = session_info.clock_time;
-  int64_t session_age_seconds = static_cast<int64_t>(current_time) - static_cast<int64_t>(session_time);
-
-  // If session has no clock_time, check if it's from a previous run (be very conservative)
-  if (session_time == 0) {
-    LOG_WARNING("Stored session for %s has no timestamp - rejecting to prevent crypto errors",
-                domain_to_string(domain));
-    return;
-  }
-
-  // The local clock can sit behind the recorded session time after a reboot
-  // before the time source resyncs. That says nothing about staleness, so
-  // accept instead of letting unsigned subtraction underflow to a huge age.
-  if (session_age_seconds < 0) {
-    LOG_DEBUG("Session time for %s is ahead of the local clock - accepting", domain_to_string(domain));
-  } else if (session_age_seconds > 3600) {
-    LOG_WARNING("Stored session for %s is too old (%lld seconds) - rejecting to prevent crypto errors",
-                domain_to_string(domain), static_cast<long long>(session_age_seconds));
-    return;
-  } else {
-    LOG_DEBUG("Session age validation passed for %s: %lld seconds old", domain_to_string(domain),
-              static_cast<long long>(session_age_seconds));
-  }
-
-  // Update the peer with the loaded session
-  auto *peer = client_->get_peer(domain);
-  if (peer) {
-    // Use update_session - it will handle counter correctly (preserve higher value)
-    if (peer->update_session(&session_info) == 0) {
-      LOG_INFO("Loaded session from storage for %s (counter: %" PRIu32 ")", domain_to_string(domain),
-               session_info.counter);
-    } else {
-      LOG_ERROR("Failed to apply stored session for %s", domain_to_string(domain));
-    }
   }
 }
 

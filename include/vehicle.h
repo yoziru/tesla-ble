@@ -501,7 +501,6 @@ class Vehicle {
   void process_follow_up_polls_();
   bool is_domain_authenticated_(UniversalMessage_Domain domain);
   void handle_authentication_response_(UniversalMessage_Domain domain, bool success);
-  void load_session_from_storage_(UniversalMessage_Domain domain);
   void persist_session_(UniversalMessage_Domain domain,
                         const UniversalMessage_RoutableMessage_session_info_t &session_info);
   void clear_stored_session_(UniversalMessage_Domain domain);

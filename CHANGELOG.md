@@ -2,12 +2,14 @@
 
 ## Unreleased
 
-### Changed
+### Fixed
 
-- Saved sessions are no longer reused after a restart; the library asks the car
-  for a new one. The old age check compared the car's clock with Unix time, so a
-  host with the right time rejected every session, and a host without it could
-  load an out-of-date one (#154).
+- Saved sessions are reused after a restart. The old age check compared the car's
+  clock with Unix time, so a host with the right time rejected every session, and
+  a host without it could load an out-of-date one (#154). A session is now stored
+  with the host's save time, and is reused for up to an hour when the host clock
+  is set. Sessions saved by earlier releases are renewed once.
+- A session is dropped when the car no longer knows the key.
 
 ## 6.7.0
 

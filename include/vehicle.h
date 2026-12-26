@@ -478,6 +478,20 @@ class Vehicle {
   // Bytes kept after a failed recovery: a frame still in progress starts within this many bytes of the end,
   // because no valid frame is longer than one maximum message plus its header.
   static constexpr size_t MAX_RETAINED_RX_SIZE = MAX_MESSAGE_SIZE + FRAME_HEADER_SIZE;
+
+  // Stored session: version, host save time (big endian), then Signatures.SessionInfo.
+  // No SessionInfo protobuf starts with this version byte.
+  static constexpr uint8_t STORED_SESSION_VERSION = 1;
+  static constexpr size_t STORED_SESSION_HEADER_SIZE = 5;
+  static constexpr uint32_t STORED_SESSION_MAX_AGE_SECONDS = 3600;
+  static constexpr uint32_t STORED_COUNTER_RESERVE = 100;
+  static constexpr time_t MIN_PLAUSIBLE_UNIX_TIME = 1700000000;  // earlier means the host clock is not set
+  static uint32_t unix_time();
+  static size_t session_index(UniversalMessage_Domain domain) {
+    return domain == UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY ? 0 : 1;
+  }
+  std::array<bool, 2> session_restore_tried_{};
+  std::array<uint32_t, 2> stored_counter_{};
   std::vector<uint8_t> rx_buffer_;
   std::shared_ptr<Command> peek_command_() const;
   void process_command_queue_();
@@ -501,8 +515,8 @@ class Vehicle {
   void process_follow_up_polls_();
   bool is_domain_authenticated_(UniversalMessage_Domain domain);
   void handle_authentication_response_(UniversalMessage_Domain domain, bool success);
-  void persist_session_(UniversalMessage_Domain domain,
-                        const UniversalMessage_RoutableMessage_session_info_t &session_info);
+  void load_session_from_storage_(UniversalMessage_Domain domain);
+  void persist_session_(UniversalMessage_Domain domain);
   void clear_stored_session_(UniversalMessage_Domain domain);
   std::string get_session_key_(UniversalMessage_Domain domain);
   void reset_all_sessions_and_connection_();

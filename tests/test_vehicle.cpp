@@ -4,8 +4,8 @@
 #include "mocks/mock_adapters.h"
 #include "tb_utils.h"
 #include "test_constants.h"
-#include "test_session_info.h"
 #include "test_command_helpers.h"
+#include "test_stored_session.h"
 
 #include <pb_decode.h>
 
@@ -29,6 +29,22 @@ using TeslaBLE::TestConstants::MOCK_VCSEC_MESSAGE;
 using TeslaBLE::TestConstants::TEST_VIN;
 
 namespace {
+std::vector<uint8_t> frame_universal_message(const UniversalMessage_RoutableMessage &message) {
+  size_t encoded_length = UniversalMessage_RoutableMessage_size;
+  std::vector<pb_byte_t> encoded(UniversalMessage_RoutableMessage_size);
+  auto status =
+      TeslaBLE::pb_encode_fields(encoded.data(), &encoded_length, UniversalMessage_RoutableMessage_fields, &message);
+  if (status != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+
+  std::vector<uint8_t> framed(encoded_length + 2);
+  framed[0] = static_cast<uint8_t>((encoded_length >> 8) & 0xFF);
+  framed[1] = static_cast<uint8_t>(encoded_length & 0xFF);
+  std::copy_n(encoded.begin(), encoded_length, framed.begin() + 2);
+  return framed;
+}
+
 std::vector<uint8_t> frame_bytes(const pb_byte_t *payload, size_t payload_length) {
   std::vector<uint8_t> framed(payload_length + 2);
   framed[0] = static_cast<uint8_t>((payload_length >> 8) & 0xFF);
@@ -67,6 +83,107 @@ std::vector<uint8_t> with_request_uuid(const std::vector<uint8_t> &frame, const 
   }
   message.request_uuid.size = uuid.size();
   std::copy(uuid.begin(), uuid.end(), message.request_uuid.bytes);
+  return frame_universal_message(message);
+}
+
+std::vector<uint8_t> make_session_info_response(const pb_byte_t *request_uuid, size_t request_uuid_length,
+                                                const pb_byte_t *mock_message, size_t mock_message_length,
+                                                const uint32_t *counter = nullptr,
+                                                const Signatures_Session_Info_Status *status = nullptr) {
+  if (!request_uuid || request_uuid_length == 0) {
+    return {};
+  }
+
+  TeslaBLE::CryptoContext crypto_context;
+  auto load_status = crypto_context.load_private_key(reinterpret_cast<const uint8_t *>(CLIENT_PRIVATE_KEY_PEM),
+                                                     strlen(CLIENT_PRIVATE_KEY_PEM) + 1);
+  if (load_status != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+
+  TeslaBLE::Client parser;
+  UniversalMessage_RoutableMessage message = UniversalMessage_RoutableMessage_init_default;
+  auto result = parser.parse_universal_message(const_cast<pb_byte_t *>(mock_message), mock_message_length, &message);
+  if (result != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+
+  Signatures_SessionInfo session_info = Signatures_SessionInfo_init_default;
+  result = parser.parse_payload_session_info(&message.payload.session_info, &session_info);
+  if (result != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+
+  if (counter != nullptr) {
+    session_info.counter = *counter;
+  }
+  if (status != nullptr) {
+    session_info.status = *status;
+  }
+
+  // Re-encode so the HMAC input and the transmitted payload are the same bytes.
+  pb_byte_t session_info_buffer[256];
+  size_t session_info_length = sizeof(session_info_buffer);
+  result = TeslaBLE::pb_encode_fields(session_info_buffer, &session_info_length, Signatures_SessionInfo_fields,
+                                      &session_info);
+  if (result != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+  message.payload.session_info.size = session_info_length;
+  std::copy(session_info_buffer, session_info_buffer + session_info_length, message.payload.session_info.bytes);
+
+  message.request_uuid.size = request_uuid_length;
+  message.has_to_destination = false;
+  std::copy(request_uuid, request_uuid + request_uuid_length, message.request_uuid.bytes);
+
+  size_t vin_length = strlen(TEST_VIN);
+  std::array<pb_byte_t, 64> metadata{};
+  size_t metadata_length = 0;
+  metadata[metadata_length++] = Signatures_Tag_TAG_SIGNATURE_TYPE;
+  metadata[metadata_length++] = 0x01;
+  metadata[metadata_length++] = Signatures_SignatureType_SIGNATURE_TYPE_HMAC;
+  metadata[metadata_length++] = Signatures_Tag_TAG_PERSONALIZATION;
+  metadata[metadata_length++] = static_cast<pb_byte_t>(vin_length);
+  std::copy_n(TEST_VIN, vin_length, metadata.begin() + metadata_length);
+  metadata_length += vin_length;
+  metadata[metadata_length++] = Signatures_Tag_TAG_CHALLENGE;
+  metadata[metadata_length++] = static_cast<pb_byte_t>(request_uuid_length);
+  std::copy_n(request_uuid, request_uuid_length, metadata.begin() + metadata_length);
+  metadata_length += request_uuid_length;
+  metadata[metadata_length++] = Signatures_Tag_TAG_END;
+
+  std::vector<pb_byte_t> hmac_input;
+  hmac_input.resize(metadata_length + session_info_length);
+  std::copy_n(metadata.begin(), metadata_length, hmac_input.begin());
+  std::copy_n(session_info_buffer, session_info_length, hmac_input.begin() + metadata_length);
+
+  uint8_t session_key[TeslaBLE::Peer::SHARED_KEY_SIZE_BYTES] = {0};
+  auto ecdh_status =
+      crypto_context.perform_tesla_ecdh(session_info.publicKey.bytes, session_info.publicKey.size, session_key);
+  if (ecdh_status != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+
+  uint8_t session_info_key[32] = {0};
+  auto kdf_status = TeslaBLE::CryptoUtils::derive_session_info_key(session_key, sizeof(session_key), session_info_key,
+                                                                   sizeof(session_info_key));
+  TeslaBLE::CryptoUtils::clear_sensitive_memory(session_key, sizeof(session_key));
+  if (kdf_status != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+
+  uint8_t expected_tag[32] = {0};
+  auto hmac_status = TeslaBLE::CryptoUtils::hmac_sha256(session_info_key, sizeof(session_info_key), hmac_input.data(),
+                                                        hmac_input.size(), expected_tag, sizeof(expected_tag));
+  TeslaBLE::CryptoUtils::clear_sensitive_memory(session_info_key, sizeof(session_info_key));
+  if (hmac_status != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+
+  message.sub_sigData.signature_data.sig_type.session_info_tag.tag.size = sizeof(expected_tag);
+  std::copy(expected_tag, expected_tag + sizeof(expected_tag),
+            message.sub_sigData.signature_data.sig_type.session_info_tag.tag.bytes);
+
   return frame_universal_message(message);
 }
 
@@ -515,47 +632,183 @@ TEST_F(VehicleTest, CounterReplaySessionInfoIsAppliedInsteadOfRejected) {
       << "Verified lower-counter session info should be applied and persisted";
 }
 
-// The stored blob does not say when it was saved, so clock_time cannot be
-// brought up to date: a restart always asks the car for a new session.
-TEST_F(VehicleTest, StoredSessionIsNotReusedAfterRestart) {
-  const auto now = static_cast<uint32_t>(
-      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+// Restarts a vehicle on the same storage after one VCSEC handshake and command.
+class StoredSessionTest : public VehicleTest {
+ protected:
+  void SetUp() override {
+    VehicleTest::SetUp();
+    start(vehicle_);
+    size_t uuid_length = 0;
+    auto uuid = extract_request_uuid(send(*vehicle_), &uuid_length);
+    mock_ble_->clear_written_data();
+    vehicle_->on_rx_data(make_vcsec_session_info_with_valid_hmac(uuid.data(), uuid_length));
+    vehicle_->loop();
+    ASSERT_EQ(mock_ble_->get_written_data().size(), 1U);
+    first_command_ = parse(mock_ble_->get_written_data().back());
+    answer(*vehicle_);
+  }
 
-  // The car's clock_time counts from its own epoch, so it can fall on either
-  // side of a host clock, including one that is not set yet.
-  for (uint32_t clock_time : {uint32_t{2000}, now + 1000000}) {
-    SCOPED_TRACE(clock_time);
-    Signatures_SessionInfo session_info = Signatures_SessionInfo_init_default;
-    session_info.status = Signatures_Session_Info_Status_SESSION_INFO_STATUS_OK;
-    session_info.clock_time = clock_time;
-    session_info.counter = 7;
-    std::memcpy(session_info.epoch, TeslaBLE::TestConstants::TEST_EPOCH, sizeof(session_info.epoch));
-    std::memcpy(session_info.publicKey.bytes, TeslaBLE::TestConstants::EXPECTED_VEHICLE_PUBLIC_KEY, 65);
-    session_info.publicKey.size = 65;
+  static void start(const std::shared_ptr<Vehicle> &vehicle) {
+    vehicle->set_vin(TEST_VIN);
+    vehicle->set_connected(true);
+    vehicle->set_awake(true);
+  }
 
-    pb_byte_t blob[256];
-    size_t blob_length = sizeof(blob);
-    ASSERT_EQ(TeslaBLE::pb_encode_fields(blob, &blob_length, Signatures_SessionInfo_fields, &session_info),
-              TeslaBLE_Status_E_OK);
-    mock_storage_->set_data("session_vcsec", std::vector<uint8_t>(blob, blob + blob_length));
+  std::shared_ptr<Vehicle> restart() {
+    auto vehicle = std::make_shared<Vehicle>(mock_ble_, mock_storage_);
+    start(vehicle);
+    mock_ble_->clear_written_data();
+    return vehicle;
+  }
 
-    auto ble = std::make_shared<MockBleAdapter>();
-    auto restarted = std::make_shared<Vehicle>(ble, mock_storage_);
-    restarted->set_vin(TEST_VIN);
-    restarted->set_connected(true);
-    restarted->set_awake(true);
-    restarted->vcsec_poll();
-    restarted->loop();
-    restarted->loop();
+  // An RKE action: unlike a status poll, it is signed and uses a counter.
+  std::vector<uint8_t> send(Vehicle &vehicle) {
+    vehicle.send_command_result(
+        UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY, "Lock",
+        [](Client *client, uint8_t *buff, size_t *len) {
+          return client->build_vcsec_action_message(VCSEC_RKEAction_E_RKE_ACTION_LOCK, buff, len);
+        },
+        nullptr);
+    vehicle.loop();
+    vehicle.loop();
+    return mock_ble_->get_written_data().empty() ? std::vector<uint8_t>{} : mock_ble_->get_written_data().back();
+  }
 
-    const auto &writes = ble->get_written_data();
-    ASSERT_FALSE(writes.empty());
-    TeslaBLE::Client parser;
-    UniversalMessage_RoutableMessage first_write = UniversalMessage_RoutableMessage_init_default;
-    ASSERT_EQ(parser.parse_universal_message(const_cast<pb_byte_t *>(writes.front().data() + 2),
-                                             writes.front().size() - 2, &first_write),
-              TeslaBLE_Status_E_OK);
-    EXPECT_EQ(first_write.which_payload, UniversalMessage_RoutableMessage_session_info_request_tag);
+  void answer(Vehicle &vehicle) {
+    vehicle.on_rx_data(with_request_uuid(make_vcsec_command_status(VCSEC_OperationStatus_E_OPERATIONSTATUS_OK),
+                                         extract_request_uuid(mock_ble_->get_written_data().back())));
+    vehicle.loop();
+    ASSERT_EQ(vehicle.pending_command_count(), 0U);
+  }
+
+  static UniversalMessage_RoutableMessage parse(const std::vector<uint8_t> &frame) {
+    Client parser;
+    UniversalMessage_RoutableMessage message = UniversalMessage_RoutableMessage_init_default;
+    EXPECT_GT(frame.size(), 2U);
+    if (frame.size() > 2) {
+      EXPECT_EQ(parser.parse_universal_message(const_cast<pb_byte_t *>(frame.data() + 2), frame.size() - 2, &message),
+                TeslaBLE_Status_E_OK);
+    }
+    return message;
+  }
+
+  static bool is_session_request(const std::vector<uint8_t> &frame) {
+    return parse(frame).which_payload == UniversalMessage_RoutableMessage_session_info_request_tag;
+  }
+
+  Signatures_SessionInfo stored_session() {
+    const auto &blob = mock_storage_->get_storage().at("session_vcsec");
+    Signatures_SessionInfo info = Signatures_SessionInfo_init_default;
+    auto stream = pb_istream_from_buffer(blob.data() + 5, blob.size() - 5);
+    EXPECT_TRUE(pb_decode(&stream, Signatures_SessionInfo_fields, &info));
+    return info;
+  }
+
+  void set_saved_at(uint32_t saved_at) {
+    const auto &blob = mock_storage_->get_storage().at("session_vcsec");
+    mock_storage_->set_data("session_vcsec", make_stored_session(blob.data() + 5, blob.size() - 5, saved_at));
+  }
+
+  UniversalMessage_RoutableMessage first_command_ = UniversalMessage_RoutableMessage_init_default;
+};
+
+TEST_F(StoredSessionTest, ResumesWithTheVehicleClockBroughtUpToDate) {
+  const auto &first = first_command_.sub_sigData.signature_data.sig_type.AES_GCM_Personalized_data;
+  set_saved_at(host_unix_time() - 600);
+
+  auto vehicle = restart();
+  const auto command = parse(send(*vehicle));
+
+  ASSERT_EQ(command.which_sub_sigData, UniversalMessage_RoutableMessage_signature_data_tag);
+  const auto &resumed = command.sub_sigData.signature_data.sig_type.AES_GCM_Personalized_data;
+  EXPECT_GT(resumed.counter, first.counter);
+  EXPECT_NEAR(resumed.expires_at, first.expires_at + 600, 5);
+}
+
+TEST_F(StoredSessionTest, StoredCounterStaysAheadWithoutASaveForEveryCommand) {
+  auto last_blob = mock_storage_->get_storage().at("session_vcsec");
+  int saves = 0;
+  for (int i = 0; i < 250; i++) {
+    const auto command = parse(send(*vehicle_));
+    ASSERT_GE(stored_session().counter, command.sub_sigData.signature_data.sig_type.AES_GCM_Personalized_data.counter);
+    const auto &blob = mock_storage_->get_storage().at("session_vcsec");
+    saves += blob != last_blob ? 1 : 0;
+    last_blob = blob;
+    ASSERT_NO_FATAL_FAILURE(answer(*vehicle_));
+  }
+  EXPECT_LE(saves, 3);
+}
+
+TEST_F(StoredSessionTest, UndatableOrOldSessionsAreNotResumed) {
+  const auto blob = mock_storage_->get_storage().at("session_vcsec");
+  const std::vector<uint8_t> session_info(blob.begin() + 5, blob.end());
+  const uint32_t now = host_unix_time();
+  auto saved = [&](uint32_t at) { return make_stored_session(session_info.data(), session_info.size(), at); };
+
+  // The last one is the form older releases wrote.
+  for (const auto &stored : {saved(0), saved(now - 3700), saved(now + 600), session_info}) {
+    mock_storage_->set_data("session_vcsec", stored);
+    auto vehicle = restart();
+    EXPECT_TRUE(is_session_request(send(*vehicle)));
+  }
+}
+
+TEST_F(StoredSessionTest, NotOnWhitelistStatusDropsAResumedSession) {
+  auto vehicle = restart();
+  const auto request = send(*vehicle);
+  ASSERT_FALSE(is_session_request(request));
+
+  VCSEC_FromVCSECMessage content = VCSEC_FromVCSECMessage_init_default;
+  content.which_sub_message = VCSEC_FromVCSECMessage_commandStatus_tag;
+  auto &status = content.sub_message.commandStatus;
+  status.operationStatus = VCSEC_OperationStatus_E_OPERATIONSTATUS_ERROR;
+  status.which_sub_message = VCSEC_CommandStatus_signedMessageStatus_tag;
+  status.sub_message.signedMessageStatus.signedMessageInformation =
+      VCSEC_SignedMessage_information_E_SIGNEDMESSAGE_INFORMATION_FAULT_NOT_ON_WHITELIST;
+  UniversalMessage_RoutableMessage reply = UniversalMessage_RoutableMessage_init_default;
+  reply.has_from_destination = true;
+  reply.from_destination.which_sub_destination = UniversalMessage_Destination_domain_tag;
+  reply.from_destination.sub_destination.domain = UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY;
+  reply.which_payload = UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag;
+  size_t length = sizeof(reply.payload.protobuf_message_as_bytes.bytes);
+  ASSERT_EQ(TeslaBLE::pb_encode_fields(reply.payload.protobuf_message_as_bytes.bytes, &length,
+                                       VCSEC_FromVCSECMessage_fields, &content),
+            TeslaBLE_Status_E_OK);
+  reply.payload.protobuf_message_as_bytes.size = length;
+  vehicle->on_rx_data(with_request_uuid(frame_universal_message(reply), extract_request_uuid(request)));
+  vehicle->loop();
+
+  EXPECT_EQ(mock_storage_->get_storage().count("session_vcsec"), 0U);
+  EXPECT_TRUE(is_session_request(send(*vehicle)));
+}
+
+TEST_F(StoredSessionTest, VehicleFaultReplacesAResumedSession) {
+  for (auto fault : {UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_INCORRECT_EPOCH,
+                     UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_UNKNOWN_KEY_ID}) {
+    SCOPED_TRACE(fault);
+    set_saved_at(host_unix_time());
+    const auto blob = mock_storage_->get_storage().at("session_vcsec");
+    auto vehicle = restart();
+    const auto request = send(*vehicle);
+    ASSERT_FALSE(is_session_request(request));
+
+    UniversalMessage_RoutableMessage error = UniversalMessage_RoutableMessage_init_default;
+    error.has_from_destination = true;
+    error.from_destination.which_sub_destination = UniversalMessage_Destination_domain_tag;
+    error.from_destination.sub_destination.domain = UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY;
+    error.has_signedMessageStatus = true;
+    error.signedMessageStatus.operation_status = UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR;
+    error.signedMessageStatus.signed_message_fault = fault;
+    mock_ble_->clear_written_data();
+    vehicle->on_rx_data(with_request_uuid(frame_universal_message(error), extract_request_uuid(request)));
+
+    vehicle->loop();
+
+    // An unknown key fails the command, so the next one has to start over.
+    const bool key_removed = fault == UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_UNKNOWN_KEY_ID;
+    EXPECT_EQ(mock_storage_->get_storage().count("session_vcsec"), key_removed ? 0U : 1U);
+    EXPECT_TRUE(is_session_request(send(*vehicle)));
+    mock_storage_->set_data("session_vcsec", blob);
   }
 }
 

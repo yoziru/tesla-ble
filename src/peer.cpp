@@ -289,6 +289,24 @@ int Peer::force_update_session(Signatures_SessionInfo *session_info) {
   return TeslaBLE_Status_E_OK;
 }
 
+void Peer::export_session_info(Signatures_SessionInfo *session_info) const {
+  session_info->status = Signatures_Session_Info_Status_SESSION_INFO_STATUS_OK;
+  session_info->counter = counter_;
+  session_info->clock_time = generate_expires_at(0);
+  std::ranges::copy(epoch_, session_info->epoch);
+  std::ranges::copy(tesla_public_key_, session_info->publicKey.bytes);
+  session_info->publicKey.size = tesla_public_key_.size();
+}
+
+int Peer::restore_session(Signatures_SessionInfo *session_info, uint32_t age_seconds) {
+  const int status = update_session(session_info);
+  if (status == TeslaBLE_Status_E_OK) {
+    // clock_time stays as stored, so newer session info from the vehicle still replaces it
+    session_start_monotonic_ -= std::chrono::seconds(age_seconds);
+  }
+  return status;
+}
+
 int Peer::construct_ad_buffer(Signatures_SignatureType signature_type, const char *vin, uint32_t expires_at,
                               pb_byte_t *output_buffer, size_t *output_length, uint32_t flags,
                               const pb_byte_t *request_hash, size_t request_hash_length, uint32_t fault,

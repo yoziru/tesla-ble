@@ -21,7 +21,7 @@
 #include "mocks/mock_adapters.h"
 #include "test_constants.h"
 #include "test_command_helpers.h"
-#include "test_session_info.h"
+#include "test_stored_session.h"
 
 #include <car_server.pb.h>
 #include <pb_encode.h>
@@ -51,6 +51,22 @@ using TeslaBLE::TestConstants::TEST_VIN;
 
 namespace {
 
+std::vector<uint8_t> frame_universal_message(const UniversalMessage_RoutableMessage &message) {
+  size_t encoded_length = UniversalMessage_RoutableMessage_size;
+  std::vector<pb_byte_t> encoded(UniversalMessage_RoutableMessage_size);
+  auto status =
+      TeslaBLE::pb_encode_fields(encoded.data(), &encoded_length, UniversalMessage_RoutableMessage_fields, &message);
+  if (status != TeslaBLE_Status_E_OK) {
+    return {};
+  }
+
+  std::vector<uint8_t> framed(encoded_length + 2);
+  framed[0] = static_cast<uint8_t>((encoded_length >> 8) & 0xFF);
+  framed[1] = static_cast<uint8_t>(encoded_length & 0xFF);
+  std::copy_n(encoded.begin(), encoded_length, framed.begin() + 2);
+  return framed;
+}
+
 Signatures_SessionInfo make_session_info(uint32_t counter) {
   Signatures_SessionInfo info = Signatures_SessionInfo_init_default;
   info.counter = counter;
@@ -61,6 +77,16 @@ Signatures_SessionInfo make_session_info(uint32_t counter) {
   std::copy_n(EXPECTED_VEHICLE_PUBLIC_KEY, sizeof(EXPECTED_VEHICLE_PUBLIC_KEY), info.publicKey.bytes);
   info.publicKey.size = sizeof(EXPECTED_VEHICLE_PUBLIC_KEY);
   return info;
+}
+
+// Preload storage with a fresh valid session, as Vehicle::load_session_from_storage_ expects.
+void preload_session(const std::shared_ptr<MockStorageAdapter> &storage, const char *key, uint32_t counter) {
+  Signatures_SessionInfo info = make_session_info(counter);
+  pb_byte_t blob[256];
+  size_t blob_length = sizeof(blob);
+  if (TeslaBLE::pb_encode_fields(blob, &blob_length, Signatures_SessionInfo_fields, &info) == TeslaBLE_Status_E_OK) {
+    storage->set_data(key, make_stored_session(blob, blob_length));
+  }
 }
 
 std::shared_ptr<Client> make_helper_client() {
@@ -192,55 +218,16 @@ class EncryptedResponseTest : public ::testing::Test {
     std::vector<uint8_t> key(reinterpret_cast<const uint8_t *>(CLIENT_PRIVATE_KEY_PEM),
                              reinterpret_cast<const uint8_t *>(CLIENT_PRIVATE_KEY_PEM) + key_length + 1);
     mock_storage_->set_data("private_key", key);
+    preload_session(mock_storage_, "session_vcsec", 100);
+    preload_session(mock_storage_, "session_infotainment", 200);
+
     vehicle_ = std::make_shared<Vehicle>(mock_ble_, mock_storage_);
     vehicle_->set_vin(TEST_VIN);
     vehicle_->set_connected(true);
     vehicle_->set_awake(true);
 
-    ASSERT_NO_FATAL_FAILURE(establish_sessions());
-
     helper_ = make_helper_client();
     ASSERT_NE(helper_, nullptr) << "Helper client with both sessions should be usable";
-  }
-
-  // Both handshakes, driven by a command whose request is never built.
-  void establish_sessions() {
-    vehicle_->send_command_result(
-        UniversalMessage_Domain_DOMAIN_INFOTAINMENT, "Handshake", [](Client *, uint8_t *, size_t *) { return 1; },
-        nullptr);
-    for (auto [domain, counter] : {std::pair{UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY, 100U},
-                                   std::pair{UniversalMessage_Domain_DOMAIN_INFOTAINMENT, 200U}}) {
-      vehicle_->loop();
-      vehicle_->loop();
-      ASSERT_FALSE(mock_ble_->get_written_data().empty());
-      const auto &frame = mock_ble_->get_written_data().back();
-      Client parser;
-      UniversalMessage_RoutableMessage request = UniversalMessage_RoutableMessage_init_default;
-      ASSERT_EQ(parser.parse_universal_message(const_cast<pb_byte_t *>(frame.data() + 2), frame.size() - 2, &request),
-                TeslaBLE_Status_E_OK);
-      ASSERT_EQ(request.which_payload, UniversalMessage_RoutableMessage_session_info_request_tag);
-
-      UniversalMessage_RoutableMessage reply = UniversalMessage_RoutableMessage_init_default;
-      reply.has_from_destination = true;
-      reply.from_destination.which_sub_destination = UniversalMessage_Destination_domain_tag;
-      reply.from_destination.sub_destination.domain = domain;
-      reply.which_payload = UniversalMessage_RoutableMessage_session_info_tag;
-      size_t info_length = sizeof(reply.payload.session_info.bytes);
-      const Signatures_SessionInfo info = make_session_info(counter);
-      ASSERT_EQ(TeslaBLE::pb_encode_fields(reply.payload.session_info.bytes, &info_length,
-                                           Signatures_SessionInfo_fields, &info),
-                TeslaBLE_Status_E_OK);
-      reply.payload.session_info.size = static_cast<pb_size_t>(info_length);
-      reply.which_sub_sigData = UniversalMessage_RoutableMessage_signature_data_tag;
-      reply.sub_sigData.signature_data.which_sig_type = Signatures_SignatureData_session_info_tag_tag;
-      const auto unsigned_reply = frame_universal_message(reply);
-      vehicle_->on_rx_data(make_session_info_response(request.uuid.bytes, request.uuid.size, unsigned_reply.data() + 2,
-                                                      unsigned_reply.size() - 2));
-    }
-    vehicle_->loop();
-    vehicle_->loop();
-    ASSERT_EQ(vehicle_->pending_command_count(), 0U);
-    mock_ble_->clear_written_data();
   }
 
   std::shared_ptr<MockBleAdapter> mock_ble_;
@@ -248,7 +235,7 @@ class EncryptedResponseTest : public ::testing::Test {
   std::shared_ptr<Vehicle> vehicle_;
   std::shared_ptr<Client> helper_;
 
-  // Sends the standard "Climate On" command with the established session and
+  // Sends the standard "Climate On" command with the preloaded session and
   // returns the encrypted request frame that was written. error_message, when given, receives the failure text.
   std::vector<uint8_t> send_climate_command(OperationOutcome *outcome, std::string *error_message = nullptr) {
     vehicle_->send_command_result(
@@ -295,7 +282,7 @@ class EncryptedResponseTest : public ::testing::Test {
 TEST_F(EncryptedResponseTest, InfotainmentCommandCompletesWithEncryptedResponse) {
   OperationOutcome outcome = OperationOutcome::FAILED;
   auto request = send_climate_command(&outcome);
-  ASSERT_FALSE(request.empty()) << "Established sessions should send the encrypted command directly";
+  ASSERT_FALSE(request.empty()) << "Preloaded sessions should send the encrypted command directly";
 
   auto response = make_ok_infotainment_response(request, 201);
   ASSERT_FALSE(response.empty()) << "Encrypted response should be built";
@@ -705,7 +692,7 @@ TEST_F(EncryptedResponseTest, VcsecCommandCompletesWithDelayedEncryptedResponse)
   vehicle_->loop();
 
   const auto &writes = mock_ble_->get_written_data();
-  ASSERT_EQ(writes.size(), 1U) << "Established sessions should send the encrypted command directly";
+  ASSERT_EQ(writes.size(), 1U) << "Preloaded sessions should send the encrypted command directly";
 
   VCSEC_FromVCSECMessage content = VCSEC_FromVCSECMessage_init_default;
   content.which_sub_message = VCSEC_FromVCSECMessage_commandStatus_tag;
@@ -863,10 +850,8 @@ TEST_F(EncryptedResponseTest, WakeAndProbeKeepIndependentRoutingAndReplayContext
     vehicle_ = std::make_shared<Vehicle>(mock_ble_, mock_storage_);
     vehicle_->set_vin(TEST_VIN);
     vehicle_->set_connected(true);
-    vehicle_->set_awake(true);
-    mock_ble_->clear_written_data();
-    ASSERT_NO_FATAL_FAILURE(establish_sessions());
     vehicle_->set_sleep_state(TeslaBLE::SleepState::ASLEEP);
+    mock_ble_->clear_written_data();
     int completions = 0;
     auto completed = [&](TeslaBLE::OperationResult result) {
       ++completions;
@@ -975,7 +960,7 @@ TEST_F(EncryptedResponseTest, CorrelatedChargeReportFiresOncePerRequest) {
   vehicle_->loop();
   vehicle_->loop();
   const auto writes = mock_ble_->get_written_data();
-  ASSERT_EQ(writes.size(), 1U) << "Established sessions should send the poll directly";
+  ASSERT_EQ(writes.size(), 1U) << "Preloaded sessions should send the poll directly";
 
   CarServer_Response content = CarServer_Response_init_default;
   content.which_response_msg = CarServer_Response_vehicleData_tag;

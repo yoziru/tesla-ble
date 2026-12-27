@@ -70,8 +70,6 @@ Vehicle::Vehicle(const std::shared_ptr<BleAdapter> &ble, const std::shared_ptr<S
     LOG_INFO("No private key found in storage");
   }
 
-  load_session_from_storage_(UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY);
-  load_session_from_storage_(UniversalMessage_Domain_DOMAIN_INFOTAINMENT);
   initialize_rx_buffer();
 }
 
@@ -409,6 +407,10 @@ void TeslaBLE::Vehicle::handle_wake_response_timeout_(const std::shared_ptr<Comm
 void TeslaBLE::Vehicle::initiate_auth_for_domain_(const std::shared_ptr<Command> &command,
                                                   UniversalMessage_Domain domain, CommandState waiting_state,
                                                   const std::string &domain_name) {
+  if (!is_domain_authenticated_(domain)) {
+    // Not in the constructor: a host may only learn the time after it starts
+    load_session_from_storage_(domain);
+  }
   if (is_domain_authenticated_(domain)) {
     if (command->domain == domain) {
       if (!set_command_phase_(command, OperationPhase::SENDING_REQUEST))
@@ -591,6 +593,11 @@ void TeslaBLE::Vehicle::process_ready_command_(const std::shared_ptr<Command> &c
       mark_command_failed_(command, CommandError::build_failed(command->name));
       return;
     }
+    // Building may have used up the stored counters: save before the request leaves
+    if (auto *peer = client_->get_peer(command->domain);
+        peer && peer->is_valid() && peer->get_counter() > stored_counter_[session_index(command->domain)]) {
+      persist_session_(command->domain);
+    }
     command->encoded_request.assign(buffer.begin(), buffer.begin() + len);
     capture_request_(command->encoded_request, request_);
   }
@@ -624,6 +631,15 @@ void TeslaBLE::Vehicle::mark_command_failed_(const std::shared_ptr<Command> &com
   auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - command->started_at);
   LOG_ERROR("[%s] Command failed after %lld ms: %s (reason: %d)", command->name.c_str(), (long long) duration.count(),
             error->message().c_str(), static_cast<int>(reason));
+  if (key_not_paired) {
+    // Sessions for a removed key must not outlive the removal, here or after a restart
+    for (auto domain : {UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY, UniversalMessage_Domain_DOMAIN_INFOTAINMENT}) {
+      if (auto *peer = client_->get_peer(domain); peer && peer->is_valid()) {
+        peer->reset();
+      }
+      clear_stored_session_(domain);
+    }
+  }
   finalize_command_(command, OperationResult::failure(std::move(error), reason));
   auto callback = key_not_paired_callback_;
   if (key_not_paired && callback) {
@@ -1175,7 +1191,7 @@ bool TeslaBLE::Vehicle::handle_session_info_message_(const UniversalMessage_Rout
   }
   if (peer && update_result == TeslaBLE_Status_E_OK) {
     LOG_INFO("Session updated for %s", domain_to_string(domain));
-    persist_session_(domain, msg.payload.session_info);
+    persist_session_(domain);
     if (&context == &request_ &&
         (!msg.has_signedMessageStatus ||
          msg.signedMessageStatus.operation_status != UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR)) {
@@ -1394,11 +1410,42 @@ std::string Vehicle::get_session_key_(UniversalMessage_Domain domain) {
   return (domain == UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY) ? "session_vcsec" : "session_infotainment";
 }
 
-void TeslaBLE::Vehicle::persist_session_(UniversalMessage_Domain domain,
-                                         const UniversalMessage_RoutableMessage_session_info_t &session_info) {
-  std::string key = get_session_key_(domain);
-  std::vector<uint8_t> sess_data(session_info.bytes, session_info.bytes + session_info.size);
-  storage_adapter_->save(key, sess_data);
+void TeslaBLE::Vehicle::persist_session_(UniversalMessage_Domain domain) {
+  auto *peer = client_->get_peer(domain);
+  if (!peer || !peer->is_valid()) {
+    return;
+  }
+
+  Signatures_SessionInfo session_info = Signatures_SessionInfo_init_default;
+  peer->export_session_info(&session_info);
+  // Saving counters ahead of use avoids a flash write for every command; the vehicle accepts gaps
+  session_info.counter += std::min(STORED_COUNTER_RESERVE, UINT32_MAX - session_info.counter);
+
+  std::array<pb_byte_t, STORED_SESSION_HEADER_SIZE + Signatures_SessionInfo_size> blob{};
+  blob[0] = STORED_SESSION_VERSION;
+  const uint32_t now = unix_time();
+  for (size_t i = 0; i < sizeof(now); i++) {
+    blob[1 + i] = static_cast<pb_byte_t>(now >> (24 - 8 * i));
+  }
+  size_t length = blob.size() - STORED_SESSION_HEADER_SIZE;
+  if (pb_encode_fields(&blob[STORED_SESSION_HEADER_SIZE], &length, Signatures_SessionInfo_fields, &session_info) !=
+      TeslaBLE_Status_E_OK) {
+    LOG_ERROR("Failed to encode session for %s", domain_to_string(domain));
+    return;
+  }
+
+  // A failed save keeps the old mark, so the next command tries again
+  if (storage_adapter_->save(get_session_key_(domain),
+                             std::vector<uint8_t>(blob.begin(), blob.begin() + STORED_SESSION_HEADER_SIZE + length))) {
+    stored_counter_[session_index(domain)] = session_info.counter;
+  } else {
+    LOG_WARNING("Failed to save session for %s", domain_to_string(domain));
+  }
+}
+
+uint32_t Vehicle::unix_time() {
+  const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  return now < MIN_PLAUSIBLE_UNIX_TIME ? 0 : static_cast<uint32_t>(now);
 }
 
 void TeslaBLE::Vehicle::reset_all_sessions_and_connection_() {
@@ -1506,89 +1553,63 @@ void TeslaBLE::Vehicle::handle_vehicle_status_command_update_(const std::shared_
 
 void TeslaBLE::Vehicle::clear_stored_session_(UniversalMessage_Domain domain) {
   std::string key = get_session_key_(domain);
+  stored_counter_[session_index(domain)] = 0;
   if (storage_adapter_->remove(key)) {
     LOG_INFO("Cleared stored session for %s", domain_to_string(domain));
   } else {
-    LOG_WARNING("Failed to clear stored session for %s (may not exist)", domain_to_string(domain));
+    LOG_DEBUG("No stored session to clear for %s", domain_to_string(domain));
   }
 }
 
 void TeslaBLE::Vehicle::load_session_from_storage_(UniversalMessage_Domain domain) {
-  std::string key = get_session_key_(domain);
+  auto *peer = client_->get_peer(domain);
+  const size_t index = session_index(domain);
+  // Once only: a session dropped after a fault must not come back from storage
+  if (!peer || !peer->is_private_key_initialized() || session_restore_tried_[index]) {
+    return;
+  }
+  session_restore_tried_[index] = true;
 
-  std::vector<uint8_t> session_data;
-  if (!storage_adapter_->load(key, session_data)) {
+  std::vector<uint8_t> blob;
+  if (!storage_adapter_->load(get_session_key_(domain), blob)) {
     LOG_DEBUG("No stored session found for %s", domain_to_string(domain));
     return;
   }
 
-  if (session_data.empty()) {
-    LOG_DEBUG("Empty session data for %s", domain_to_string(domain));
+  UniversalMessage_RoutableMessage_session_info_t encoded;
+  if (blob.size() <= STORED_SESSION_HEADER_SIZE || blob[0] != STORED_SESSION_VERSION ||
+      blob.size() - STORED_SESSION_HEADER_SIZE > sizeof(encoded.bytes)) {
+    LOG_DEBUG("Stored session for %s is in an unknown format", domain_to_string(domain));
     return;
   }
 
-  // Create a session_info_t structure for parsing
-  UniversalMessage_RoutableMessage_session_info_t session_info_buffer;
-  if (session_data.size() > sizeof(session_info_buffer.bytes)) {
-    LOG_ERROR("Session data too large for %s: %zu bytes", domain_to_string(domain), session_data.size());
+  // The vehicle's clock has advanced since the save, by an amount only host time can tell
+  uint32_t saved_at = 0;
+  for (size_t i = 1; i < STORED_SESSION_HEADER_SIZE; i++) {
+    saved_at = (saved_at << 8) | blob[i];
+  }
+  const uint32_t now = unix_time();
+  if (saved_at == 0 || now < saved_at || now - saved_at > STORED_SESSION_MAX_AGE_SECONDS) {
+    LOG_DEBUG("Stored session for %s is too old or cannot be dated", domain_to_string(domain));
     return;
   }
 
-  std::copy_n(session_data.data(), session_data.size(), session_info_buffer.bytes);
-  session_info_buffer.size = session_data.size();
-
-  // Parse the session info
+  std::copy(blob.begin() + STORED_SESSION_HEADER_SIZE, blob.end(), encoded.bytes);
+  encoded.size = blob.size() - STORED_SESSION_HEADER_SIZE;
   Signatures_SessionInfo session_info = Signatures_SessionInfo_init_default;
-  int result = client_->parse_payload_session_info(&session_info_buffer, &session_info);
-  if (result != 0) {
-    LOG_ERROR("Failed to parse stored session info for %s: %d", domain_to_string(domain), result);
+  if (client_->parse_payload_session_info(&encoded, &session_info) != 0 ||
+      session_info.status != Signatures_Session_Info_Status_SESSION_INFO_STATUS_OK ||
+      session_info.counter > UINT32_MAX - STORED_COUNTER_RESERVE) {  // too close to running out
+    LOG_WARNING("Stored session for %s is not usable", domain_to_string(domain));
     return;
   }
 
-  // Validate session status
-  if (session_info.status != Signatures_Session_Info_Status_SESSION_INFO_STATUS_OK) {
-    LOG_WARNING("Stored session for %s has invalid status: %d", domain_to_string(domain),
-                static_cast<int>(session_info.status));
-    return;
-  }
-
-  // Validate session age - reject sessions older than 1 hour to prevent INVALID_SIGNATURE errors
-  // Stale sessions cause crypto failures when vehicle's internal state changes
-  uint32_t current_time = static_cast<uint32_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-  uint32_t session_time = session_info.clock_time;
-  int64_t session_age_seconds = static_cast<int64_t>(current_time) - static_cast<int64_t>(session_time);
-
-  // If session has no clock_time, check if it's from a previous run (be very conservative)
-  if (session_time == 0) {
-    LOG_WARNING("Stored session for %s has no timestamp - rejecting to prevent crypto errors",
-                domain_to_string(domain));
-    return;
-  }
-
-  // The local clock can sit behind the recorded session time after a reboot
-  // before the time source resyncs. That says nothing about staleness, so
-  // accept instead of letting unsigned subtraction underflow to a huge age.
-  if (session_age_seconds < 0) {
-    LOG_DEBUG("Session time for %s is ahead of the local clock - accepting", domain_to_string(domain));
-  } else if (session_age_seconds > 3600) {
-    LOG_WARNING("Stored session for %s is too old (%lld seconds) - rejecting to prevent crypto errors",
-                domain_to_string(domain), static_cast<long long>(session_age_seconds));
-    return;
+  if (peer->restore_session(&session_info, now - saved_at) == TeslaBLE_Status_E_OK) {
+    stored_counter_[index] = session_info.counter;
+    LOG_INFO("Loaded session from storage for %s (counter: %" PRIu32 ")", domain_to_string(domain),
+             session_info.counter);
   } else {
-    LOG_DEBUG("Session age validation passed for %s: %lld seconds old", domain_to_string(domain),
-              static_cast<long long>(session_age_seconds));
-  }
-
-  // Update the peer with the loaded session
-  auto *peer = client_->get_peer(domain);
-  if (peer) {
-    // Use update_session - it will handle counter correctly (preserve higher value)
-    if (peer->update_session(&session_info) == 0) {
-      LOG_INFO("Loaded session from storage for %s (counter: %" PRIu32 ")", domain_to_string(domain),
-               session_info.counter);
-    } else {
-      LOG_ERROR("Failed to apply stored session for %s", domain_to_string(domain));
-    }
+    LOG_ERROR("Failed to apply stored session for %s", domain_to_string(domain));
   }
 }
 

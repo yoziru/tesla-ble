@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- The receive path needs about 4 KB less stack: the vehicle data reply and the
+  received messages are held on the heap, a reply is decrypted in place, and the
+  1 KB log buffer is only reserved when no log callback is set.
+  `MessageProcessor::MessageHandler` now takes a non-const reference.
+
 ### Fixed
 
 - Saved sessions are reused after a restart. The old age check compared the car's

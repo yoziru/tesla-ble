@@ -27,7 +27,8 @@ namespace TeslaBLE {
  */
 class MessageProcessor {
  public:
-  using MessageHandler = std::function<void(const UniversalMessage_RoutableMessage &)>;
+  // The message is the processor's own copy; the handler may change it in place.
+  using MessageHandler = std::function<void(UniversalMessage_RoutableMessage &)>;
 
   /**
    * @brief Constructor with message handler

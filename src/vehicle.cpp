@@ -23,6 +23,8 @@
 #include <vector>
 #include <array>
 #include <cstdlib>  // for rand()
+#include <memory>
+#include <new>
 #include <string_view>
 #include <utility>  // for std::cmp_greater, std::cmp_less_equal
 
@@ -57,8 +59,8 @@ Vehicle::Vehicle(const std::shared_ptr<BleAdapter> &ble, const std::shared_ptr<S
     : ble_adapter_(ble),
       storage_adapter_(storage),
       client_(std::make_shared<Client>()),
-      message_processor_(std::make_unique<MessageProcessor>(
-          [this](const UniversalMessage_RoutableMessage &msg) { handle_message_(msg); })) {
+      message_processor_(
+          std::make_unique<MessageProcessor>([this](UniversalMessage_RoutableMessage &msg) { handle_message_(msg); })) {
   std::vector<uint8_t> key_buffer;
   if (storage_adapter_->load("private_key", key_buffer)) {
     if (client_->load_private_key(key_buffer.data(), key_buffer.size()) == 0) {
@@ -848,11 +850,11 @@ void TeslaBLE::Vehicle::process_complete_message() {
 
   std::vector<uint8_t> full_msg(rx_buffer_.begin(), rx_buffer_.begin() + msg_len);
   std::vector<uint8_t> msg_data(rx_buffer_.begin() + FRAME_HEADER_SIZE, rx_buffer_.begin() + msg_len);
-  UniversalMessage_RoutableMessage msg = UniversalMessage_RoutableMessage_init_default;
-  if (client_->parse_universal_message(msg_data.data(), msg_data.size(), &msg) == 0) {
+  const auto msg = std::make_unique<UniversalMessage_RoutableMessage>();
+  if (client_->parse_universal_message(msg_data.data(), msg_data.size(), msg.get()) == 0) {
     LOG_DEBUG("Successfully parsed universal message");
-    log_routable_message(TESLA_LOG_TAG, &msg);
-    message_processor_->queue_message(msg);
+    log_routable_message(TESLA_LOG_TAG, msg.get());
+    message_processor_->queue_message(*msg);
     rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.begin() + msg_len);
     recovery_attempted_ = false;
   } else {
@@ -985,7 +987,7 @@ bool inflate_zlib(const pb_byte_t *input, size_t length, std::vector<pb_byte_t> 
 }  // namespace
 #endif
 
-void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
+void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage &msg) {
   const auto generation = connection_generation_;
   if (message_callback_) {
     message_callback_(msg);
@@ -1044,23 +1046,24 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
       return;
     }
     const auto &signature = msg.sub_sigData.signature_data.sig_type.AES_GCM_Response_data;
-    UniversalMessage_RoutableMessage_protobuf_message_as_bytes_t plaintext{};
+    // Decrypted in place to keep a second payload buffer off the stack. A failure returns,
+    // so a partly written payload is never read.
+    auto &payload = msg.payload.protobuf_message_as_bytes;
     size_t length = 0;
     const auto fault = msg.has_signedMessageStatus ? msg.signedMessageStatus.signed_message_fault
                                                    : UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE;
-    if (peer->decrypt_response(msg.payload.protobuf_message_as_bytes.bytes, msg.payload.protobuf_message_as_bytes.size,
-                               signature.nonce, signature.tag, context->hash.data(), context->hash_length, msg.flags,
-                               fault, signature.counter, plaintext.bytes, sizeof(plaintext.bytes),
-                               &length) != TeslaBLE_Status_E_OK ||
+    if (peer->decrypt_response(payload.bytes, payload.size, signature.nonce, signature.tag, context->hash.data(),
+                               context->hash_length, msg.flags, fault, signature.counter, payload.bytes,
+                               sizeof(payload.bytes), &length) != TeslaBLE_Status_E_OK ||
         !context->responses.add(signature.counter)) {
       return;
     }
-    plaintext.size = length;
+    payload.size = length;
     // Only inflate what has already been authenticated.
     if (context->domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT && (msg.flags & FLAG_MASK_COMPRESSED_ZLIB) &&
         length > 0) {
 #ifdef TESLABLE_HAS_ZLIB
-      if (!inflate_zlib(plaintext.bytes, length, inflated)) {
+      if (!inflate_zlib(payload.bytes, length, inflated)) {
         LOG_ERROR("Failed to inflate compressed vehicle data reply (%zu bytes)", length);
         return;
       }
@@ -1070,7 +1073,6 @@ void TeslaBLE::Vehicle::handle_message_(UniversalMessage_RoutableMessage msg) {
       return;
 #endif
     }
-    msg.payload.protobuf_message_as_bytes = plaintext;
     msg.which_sub_sigData = 0;
     authenticated = true;
   }
@@ -1312,7 +1314,14 @@ void TeslaBLE::Vehicle::handle_carserver_message_(const UniversalMessage_Routabl
                                                   bool authenticated, const std::vector<pb_byte_t> *inflated) {
   const auto generation = connection_generation_;
   LOG_DEBUG("Processing CarServer message");
-  CarServer_Response response = CarServer_Response_init_default;
+  // About 2 KB, too much for the loop task's stack.
+  const std::unique_ptr<CarServer_Response> owned_response(new (std::nothrow)
+                                                               CarServer_Response CarServer_Response_init_default);
+  if (!owned_response) {
+    LOG_ERROR("No memory to parse CarServer response");
+    return;
+  }
+  CarServer_Response &response = *owned_response;
   MediaNowPlaying now_playing;
   std::string update_version;
   std::vector<PreconditionScheduleEntry> precondition_schedules;
@@ -1477,6 +1486,7 @@ bool Vehicle::attempt_buffer_recovery_(int &msg_len) {
   LOG_INFO("Attempting to recover buffer from %zu bytes", rx_buffer_.size());
 
   // Resync only to a complete candidate that also decodes as a UniversalMessage.
+  const auto candidate = std::make_unique<UniversalMessage_RoutableMessage>();
   for (size_t i = 1; i + FRAME_HEADER_SIZE <= rx_buffer_.size(); i++) {
     uint16_t potential_len = (rx_buffer_.at(i) << 8) | rx_buffer_.at(i + 1);
     size_t potential_total = static_cast<size_t>(potential_len) + FRAME_HEADER_SIZE;
@@ -1485,17 +1495,17 @@ bool Vehicle::attempt_buffer_recovery_(int &msg_len) {
       continue;
     }
 
-    UniversalMessage_RoutableMessage candidate = UniversalMessage_RoutableMessage_init_default;
-    if (client_->parse_universal_message(rx_buffer_.data() + i + FRAME_HEADER_SIZE, potential_len, &candidate) != 0) {
+    if (client_->parse_universal_message(rx_buffer_.data() + i + FRAME_HEADER_SIZE, potential_len, candidate.get()) !=
+        0) {
       continue;
     }
     bool valid_from_destination =
-        candidate.has_from_destination &&
-        candidate.from_destination.which_sub_destination == UniversalMessage_Destination_domain_tag &&
-        (candidate.from_destination.sub_destination.domain == UniversalMessage_Domain_DOMAIN_BROADCAST ||
-         candidate.from_destination.sub_destination.domain == UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY ||
-         candidate.from_destination.sub_destination.domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT);
-    if (!valid_from_destination || (candidate.which_payload == 0 && !candidate.has_signedMessageStatus)) {
+        candidate->has_from_destination &&
+        candidate->from_destination.which_sub_destination == UniversalMessage_Destination_domain_tag &&
+        (candidate->from_destination.sub_destination.domain == UniversalMessage_Domain_DOMAIN_BROADCAST ||
+         candidate->from_destination.sub_destination.domain == UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY ||
+         candidate->from_destination.sub_destination.domain == UniversalMessage_Domain_DOMAIN_INFOTAINMENT);
+    if (!valid_from_destination || (candidate->which_payload == 0 && !candidate->has_signedMessageStatus)) {
       continue;
     }
 

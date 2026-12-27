@@ -495,7 +495,8 @@ class Vehicle {
   std::vector<uint8_t> rx_buffer_;
   std::shared_ptr<Command> peek_command_() const;
   void process_command_queue_();
-  void handle_message_(UniversalMessage_RoutableMessage msg);
+  // Decrypts the payload in place.
+  void handle_message_(UniversalMessage_RoutableMessage &msg);
   void process_idle_command_(const std::shared_ptr<Command> &command);
   void process_authenticating_command_(const std::shared_ptr<Command> &command);
   void process_auth_response_waiting_command_(const std::shared_ptr<Command> &command);

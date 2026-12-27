@@ -1598,7 +1598,8 @@ void TeslaBLE::Vehicle::load_session_from_storage_(UniversalMessage_Domain domai
   encoded.size = blob.size() - STORED_SESSION_HEADER_SIZE;
   Signatures_SessionInfo session_info = Signatures_SessionInfo_init_default;
   if (client_->parse_payload_session_info(&encoded, &session_info) != 0 ||
-      session_info.status != Signatures_Session_Info_Status_SESSION_INFO_STATUS_OK) {
+      session_info.status != Signatures_Session_Info_Status_SESSION_INFO_STATUS_OK ||
+      session_info.counter == UINT32_MAX) {  // no counter left to sign with
     LOG_WARNING("Stored session for %s is not usable", domain_to_string(domain));
     return;
   }

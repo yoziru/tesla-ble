@@ -11,6 +11,13 @@
   `ClosureMoveRequest.tonneau` with `OPEN`, `CLOSE`, and `STOP`, matching
   vehicle-command `OpenTonneau`, `CloseTonneau`, and `StopTonneau`.
 
+### Changed
+
+- The receive path needs about 4 KB less stack: the vehicle data reply and the
+  received messages are held on the heap, a reply is decrypted in place, and the
+  1 KB log buffer is only reserved when no log callback is set.
+  `MessageProcessor::MessageHandler` now takes a non-const reference.
+
 ### Fixed
 
 - A user command skips status polls that have not been sent, so it is not stuck
@@ -18,6 +25,12 @@
   to finish, matching vehicle-command's one-in-flight `Send`. Skipped poll
   callbacks run after the new command is queued, so a callback that enqueues
   another command lands behind it.
+- Saved sessions are reused after a restart. The old age check compared the car's
+  clock with Unix time, so a host with the right time rejected every session, and
+  a host without it could load an out-of-date one (#154). A session is now stored
+  with the host's save time, and is reused for up to an hour when the host clock
+  is set. Sessions saved by earlier releases are renewed once.
+- A session is dropped when the car no longer knows the key.
 
 ## 6.7.0
 

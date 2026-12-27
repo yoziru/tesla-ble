@@ -51,19 +51,21 @@ size_t MessageProcessor::process_messages() {
     generation = generation_;
   }
 
+  // A RoutableMessage is ~750 bytes, too much for the stack under the handler.
+  // One allocation per call that has work; an idle loop still allocates nothing.
+  const auto msg = std::make_unique<UniversalMessage_RoutableMessage>();
   size_t processed = 0;
   for (size_t taken = 0; taken < to_process; ++taken) {
-    UniversalMessage_RoutableMessage msg = UniversalMessage_RoutableMessage_init_default;
     {
       std::scoped_lock lock(queue_mutex_);
       if (message_queue_.empty() || generation != generation_) {
         break;
       }
-      msg = message_queue_.front();
+      *msg = message_queue_.front();
       message_queue_.pop();
     }
     if (message_handler_) {
-      message_handler_(msg);
+      message_handler_(*msg);
       processed++;
     }
   }

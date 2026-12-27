@@ -104,11 +104,14 @@ TEST_F(LoggingTest, NoCallbackFallback) {
   // Temporarily remove callback to test fallback
   set_log_callback(nullptr);
 
-  // This should not crash - it will use the fallback implementation
-  EXPECT_NO_THROW(LOG_INFO("Fallback test"));
+  testing::internal::CaptureStdout();
+  LOG_INFO("Fallback %d", 7);
+  const std::string output = testing::internal::GetCapturedStdout();
 
   // Restore callback
   set_log_callback(test_log_callback);
+
+  EXPECT_EQ(output, "[INFO ][TeslaBLE] Fallback 7\n");
 }
 
 TEST_F(LoggingTest, FormatHexUtility) {

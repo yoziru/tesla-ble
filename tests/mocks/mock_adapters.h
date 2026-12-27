@@ -45,11 +45,16 @@ class MockStorageAdapter : public StorageAdapter {
   }
 
   bool save(const std::string &key, const std::vector<uint8_t> &value) override {
+    if (fail_saves) {
+      return false;
+    }
     storage_[key] = value;
     return true;
   }
 
   bool remove(const std::string &key) override { return storage_.erase(key) > 0; }
+
+  bool fail_saves = false;
 
   // Helper to preload data
   void set_data(const std::string &key, const std::vector<uint8_t> &value) { storage_[key] = value; }

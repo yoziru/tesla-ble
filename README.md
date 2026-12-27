@@ -40,6 +40,15 @@ vehicle credentials, pairing evidence and host-owned last-known telemetry.
 means the protocol completion condition was received, not that refreshed
 telemetry proves the requested state. A lost reply can leave an unknown outcome
 even after retries; retries reuse the encoded request within the same session.
+Authenticated requests use a 10-second `expires_at`. The signature is built
+before the asynchronous BLE flush, and the car checks that timestamp when it
+accepts the request, not when the reply finishes. `ERROR_TIME_EXPIRED` applies
+session info attached to the fault, or requests a new session, and signs the
+in-flight command once. An infotainment fault has to name that request;
+VCSEC may omit the UUID. A second fault ends it. Silence gets one identical
+resend; chunks of the matching reply postpone that resend, so a long transfer
+is not cut off. Unrelated frames do not. Fault logs include the last six
+characters of the VIN.
 Command names are diagnostic labels, not authentication or refresh policy.
 
 `set_seat_climate()` sends one heat/cool request; the car handles exclusivity.

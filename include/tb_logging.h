@@ -25,8 +25,10 @@ void log_aes_gcm_personalized_signature_data(const char *tag,
                                              const Signatures_AES_GCM_Personalized_Signature_Data *data);
 void log_destination(const char *tag, const char *prefix, const UniversalMessage_Destination *dest);
 void log_information_request(const char *tag, const VCSEC_InformationRequest *msg);
-void log_message_status(const char *tag, const UniversalMessage_MessageStatus *status);
-void log_routable_message(const char *tag, const UniversalMessage_RoutableMessage *msg);
+void log_message_status(const char *tag, const UniversalMessage_MessageStatus *status,
+                        const char *vehicle_id = nullptr);
+void log_routable_message(const char *tag, const UniversalMessage_RoutableMessage *msg,
+                          const char *vehicle_id = nullptr);
 void log_session_info_request(const char *tag, const UniversalMessage_SessionInfoRequest *req);
 void log_session_info(const char *tag, const Signatures_SessionInfo *req);
 void log_signature_data(const char *tag, const Signatures_SignatureData *sig);

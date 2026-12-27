@@ -71,6 +71,12 @@ class CommandError {
     return std::make_unique<CommandError>(domain + " session expired", Severity::TEMPORARY, Outcome::DEFINITELY_FAILED);
   }
 
+  // The vehicle rejected the request because expires_at was already past. It did not run.
+  static std::unique_ptr<CommandError> time_expired(const std::string &command) {
+    return std::make_unique<CommandError>(command + " expired before the vehicle accepted it", Severity::PERMANENT,
+                                          Outcome::DEFINITELY_FAILED);
+  }
+
   static std::unique_ptr<CommandError> session_stale(const std::string &domain) {
     return std::make_unique<CommandError>(domain + " session stale - connection reset", Severity::TEMPORARY,
                                           Outcome::MAY_HAVE_SUCCEEDED);

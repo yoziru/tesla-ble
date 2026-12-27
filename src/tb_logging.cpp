@@ -111,11 +111,15 @@ const char *message_fault_to_string(UniversalMessage_MessageFault_E fault) {
 }
 
 // Function to log UniversalMessage_MessageStatus
-void log_message_status(const char *tag, const UniversalMessage_MessageStatus *status) {
+void log_message_status(const char *tag, const UniversalMessage_MessageStatus *status, const char *vehicle_id) {
   LOG_ERROR("  MessageStatus:");
   LOG_DEBUG("    operation_status: %s", operation_status_to_string(status->operation_status));
   if (status->signed_message_fault != UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_NONE) {
-    LOG_ERROR("    signed_message_fault: %s", message_fault_to_string(status->signed_message_fault));
+    if (vehicle_id != nullptr && vehicle_id[0] != '\0') {
+      LOG_ERROR("[%s] signed_message_fault: %s", vehicle_id, message_fault_to_string(status->signed_message_fault));
+    } else {
+      LOG_ERROR("    signed_message_fault: %s", message_fault_to_string(status->signed_message_fault));
+    }
   } else {
     LOG_DEBUG("    signed_message_fault: %s", message_fault_to_string(status->signed_message_fault));
   }
@@ -350,7 +354,7 @@ void log_information_request(const char *tag, const VCSEC_InformationRequest *ms
   LOG_VERBOSE("  slot: %" PRIu32, msg->key.slot);
 }
 
-void log_routable_message(const char *tag, const UniversalMessage_RoutableMessage *msg) {
+void log_routable_message(const char *tag, const UniversalMessage_RoutableMessage *msg, const char *vehicle_id) {
   LOG_DEBUG("UniversalMessage_RoutableMessage:");
   LOG_DEBUG("  has_to_destination: %s", msg->has_to_destination ? "true" : "false");
   if (msg->has_to_destination) {
@@ -386,7 +390,7 @@ void log_routable_message(const char *tag, const UniversalMessage_RoutableMessag
 
   LOG_DEBUG("  has_signedMessageStatus: %s", msg->has_signedMessageStatus ? "true" : "false");
   if (msg->has_signedMessageStatus) {
-    log_message_status(tag, &msg->signedMessageStatus);
+    log_message_status(tag, &msg->signedMessageStatus, vehicle_id);
   }
 
   LOG_DEBUG("  which_sub_sigData: %d", msg->which_sub_sigData);

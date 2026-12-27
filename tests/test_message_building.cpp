@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
+#include <pb_decode.h>
 #include <client.h>
+#include <tb_utils.h>
 #include <cstring>
 #include <limits>
 #include <universal_message.pb.h>
@@ -647,4 +649,50 @@ TEST_F(MessageBuildingTest, BuildSetCabinOverheatProtectionViaBuilder) {
       buffer, &length, CarServer_VehicleAction_setCabinOverheatProtectionAction_tag, &cop_action);
   EXPECT_EQ(result, TeslaBLE_Status_E_OK) << "Building set cabin overheat protection via builder should succeed";
   EXPECT_GT(length, 0) << "Message should have non-zero length";
+}
+
+TEST_F(MessageBuildingTest, PoweredFrunkAndTonneauUseTheClosureMoveFields) {
+  // close_frunk / stop_frunk and the tonneau helpers send these exact fields.
+  // Close matches CloseTrunk and CloseTonneau (CLOSE). Stop matches StopTonneau.
+  struct Case {
+    const char *name;
+    void (*set)(VCSEC_ClosureMoveRequest &);
+    VCSEC_ClosureMoveType_E (*read)(const VCSEC_ClosureMoveRequest &);
+    VCSEC_ClosureMoveType_E expected;
+  };
+  const Case cases[] = {
+      {"close frunk",
+       [](VCSEC_ClosureMoveRequest &r) { r.frontTrunk = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_CLOSE; },
+       [](const VCSEC_ClosureMoveRequest &r) { return r.frontTrunk; }, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_CLOSE},
+      {"stop frunk", [](VCSEC_ClosureMoveRequest &r) { r.frontTrunk = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_STOP; },
+       [](const VCSEC_ClosureMoveRequest &r) { return r.frontTrunk; }, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_STOP},
+      {"open tonneau", [](VCSEC_ClosureMoveRequest &r) { r.tonneau = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_OPEN; },
+       [](const VCSEC_ClosureMoveRequest &r) { return r.tonneau; }, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_OPEN},
+      {"close tonneau",
+       [](VCSEC_ClosureMoveRequest &r) { r.tonneau = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_CLOSE; },
+       [](const VCSEC_ClosureMoveRequest &r) { return r.tonneau; }, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_CLOSE},
+      {"stop tonneau", [](VCSEC_ClosureMoveRequest &r) { r.tonneau = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_STOP; },
+       [](const VCSEC_ClosureMoveRequest &r) { return r.tonneau; }, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_STOP},
+  };
+  for (const auto &item : cases) {
+    SCOPED_TRACE(item.name);
+    VCSEC_ClosureMoveRequest request = VCSEC_ClosureMoveRequest_init_zero;
+    item.set(request);
+    pb_byte_t buffer[VCSEC_UnsignedMessage_size];
+    size_t length = sizeof(buffer);
+    VCSEC_UnsignedMessage message = VCSEC_UnsignedMessage_init_zero;
+    message.which_sub_message = VCSEC_UnsignedMessage_closureMoveRequest_tag;
+    message.sub_message.closureMoveRequest = request;
+    ASSERT_EQ(TeslaBLE::pb_encode_fields(buffer, &length, VCSEC_UnsignedMessage_fields, &message),
+              TeslaBLE_Status_E_OK);
+    VCSEC_UnsignedMessage decoded = VCSEC_UnsignedMessage_init_zero;
+    auto stream = pb_istream_from_buffer(buffer, length);
+    ASSERT_TRUE(pb_decode(&stream, VCSEC_UnsignedMessage_fields, &decoded));
+    ASSERT_EQ(decoded.which_sub_message, VCSEC_UnsignedMessage_closureMoveRequest_tag);
+    EXPECT_EQ(item.read(decoded.sub_message.closureMoveRequest), item.expected);
+    pb_byte_t built[UniversalMessage_RoutableMessage_size + 2];
+    size_t built_length = sizeof(built);
+    EXPECT_EQ(client->build_vcsec_closure_message(&request, built, &built_length), TeslaBLE_Status_E_OK);
+    EXPECT_GT(built_length, 2u);
+  }
 }

@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <vehicle.h>
+#include "crypto_context.h"
 #include "mocks/mock_adapters.h"
+#include "peer.h"
 #include "tb_utils.h"
 #include "test_constants.h"
 #include "test_command_helpers.h"
@@ -548,6 +550,7 @@ TEST_F(VehicleTest, PollAndChargingCommandResponsesStaySerialized) {
   vehicle_->set_connected(true);
   vehicle_->set_awake(true);
   vehicle_->vcsec_poll();
+  vehicle_->loop();
   int charging_limit = 80;
   TeslaBLE::OperationOutcome charging_outcome = TeslaBLE::OperationOutcome::FAILED;
   vehicle_->send_command_result(
@@ -3671,4 +3674,146 @@ TEST_F(VehicleInternalTest, CorrelatedChargeReportsIgnoreUnauthenticatedReplies)
   vehicle_->loop();
   EXPECT_EQ(reports, 0);
   EXPECT_GT(ordinary_reports, 0);
+}
+
+TEST_F(VehicleTest, UserCommandDropsUnsentPolls) {
+  vehicle_->set_connected(true);
+  vehicle_->set_sleep_state(TeslaBLE::SleepState::AWAKE);
+  int skipped = 0;
+  vehicle_->send_command_result(
+      UniversalMessage_Domain_DOMAIN_INFOTAINMENT, "Charge State Poll", [](Client *, uint8_t *, size_t *) { return 0; },
+      [&](TeslaBLE::OperationResult result) {
+        if (result.is_skipped()) {
+          ++skipped;
+        }
+      },
+      TeslaBLE::WakePolicy::NO_WAKE_SKIP);
+  vehicle_->closures_state_poll(TeslaBLE::WakePolicy::NO_WAKE_SKIP);
+  vehicle_->lock([](TeslaBLE::OperationResult) {});
+
+  auto &queue = vehicle_->get_command_queue_for_testing();
+  ASSERT_EQ(queue.size(), 1u);
+  EXPECT_EQ(queue.front()->name, "Lock");
+  EXPECT_EQ(skipped, 1);
+}
+
+TEST_F(VehicleTest, SkippedPollCallbackQueuesBehindTheNewCommand) {
+  vehicle_->set_connected(true);
+  vehicle_->set_sleep_state(TeslaBLE::SleepState::AWAKE);
+  vehicle_->send_command_result(
+      UniversalMessage_Domain_DOMAIN_INFOTAINMENT, "Charge State Poll", [](Client *, uint8_t *, size_t *) { return 0; },
+      [this](TeslaBLE::OperationResult result) {
+        if (result.is_skipped()) {
+          vehicle_->unlock([](TeslaBLE::OperationResult) {});
+        }
+      },
+      TeslaBLE::WakePolicy::NO_WAKE_SKIP);
+  vehicle_->lock([](TeslaBLE::OperationResult) {});
+
+  auto queue = vehicle_->get_command_queue_for_testing();
+  ASSERT_EQ(queue.size(), 2u);
+  EXPECT_EQ(queue.front()->name, "Lock");
+  queue.pop();
+  EXPECT_EQ(queue.front()->name, "Unlock");
+}
+
+namespace {
+
+VCSEC_ClosureMoveRequest decode_closure_request(const std::vector<uint8_t> &session_frame,
+                                                const std::vector<uint8_t> &command_frame) {
+  Client parser;
+  UniversalMessage_RoutableMessage session_message = UniversalMessage_RoutableMessage_init_default;
+  EXPECT_EQ(parser.parse_universal_message(const_cast<uint8_t *>(session_frame.data()) + 2, session_frame.size() - 2,
+                                           &session_message),
+            TeslaBLE_Status_E_OK);
+  Signatures_SessionInfo session_info = Signatures_SessionInfo_init_default;
+  EXPECT_EQ(parser.parse_payload_session_info(&session_message.payload.session_info, &session_info),
+            TeslaBLE_Status_E_OK);
+
+  auto crypto = std::make_shared<TeslaBLE::CryptoContext>();
+  EXPECT_EQ(crypto->load_private_key(reinterpret_cast<const uint8_t *>(CLIENT_PRIVATE_KEY_PEM),
+                                     strlen(CLIENT_PRIVATE_KEY_PEM) + 1),
+            TeslaBLE_Status_E_OK);
+  TeslaBLE::Peer peer(UniversalMessage_Domain_DOMAIN_VEHICLE_SECURITY, crypto, TEST_VIN);
+  EXPECT_EQ(peer.update_session(&session_info), TeslaBLE_Status_E_OK);
+
+  UniversalMessage_RoutableMessage message = UniversalMessage_RoutableMessage_init_default;
+  EXPECT_EQ(parser.parse_universal_message(const_cast<uint8_t *>(command_frame.data()) + 2, command_frame.size() - 2,
+                                           &message),
+            TeslaBLE_Status_E_OK);
+  EXPECT_EQ(message.which_payload, UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag);
+  EXPECT_EQ(message.which_sub_sigData, UniversalMessage_RoutableMessage_signature_data_tag);
+  EXPECT_EQ(message.sub_sigData.signature_data.which_sig_type, Signatures_SignatureData_AES_GCM_Personalized_data_tag);
+  const auto &signature = message.sub_sigData.signature_data.sig_type.AES_GCM_Personalized_data;
+
+  pb_byte_t ad_buffer[80];
+  size_t ad_length = 0;
+  EXPECT_EQ(peer.construct_ad_buffer(Signatures_SignatureType_SIGNATURE_TYPE_AES_GCM_PERSONALIZED, TEST_VIN,
+                                     signature.expires_at, ad_buffer, &ad_length, message.flags, nullptr, 0, 0,
+                                     signature.counter),
+            TeslaBLE_Status_E_OK);
+  pb_byte_t ad_hash[32];
+  EXPECT_EQ(TeslaBLE::CryptoUtils::sha256_hash(ad_buffer, ad_length, ad_hash), TeslaBLE_Status_E_OK);
+
+  const auto &ciphertext = message.payload.protobuf_message_as_bytes;
+  std::vector<pb_byte_t> plaintext(ciphertext.size);
+  EXPECT_EQ(TeslaBLE::CryptoUtils::aes_gcm_decrypt(peer.get_shared_secret(), signature.nonce, ad_hash, sizeof(ad_hash),
+                                                   ciphertext.bytes, ciphertext.size, signature.tag, plaintext.data(),
+                                                   plaintext.size()),
+            TeslaBLE_Status_E_OK);
+
+  VCSEC_UnsignedMessage payload = VCSEC_UnsignedMessage_init_default;
+  auto stream = pb_istream_from_buffer(plaintext.data(), plaintext.size());
+  EXPECT_TRUE(pb_decode(&stream, VCSEC_UnsignedMessage_fields, &payload));
+  EXPECT_EQ(payload.which_sub_message, VCSEC_UnsignedMessage_closureMoveRequest_tag);
+  return payload.sub_message.closureMoveRequest;
+}
+
+}  // namespace
+
+TEST_F(VehicleTest, ClosureMethodsSendTheRequestedMove) {
+  struct Case {
+    const char *name;
+    void (Vehicle::*send)(Command::OperationResultCallback);
+    VCSEC_ClosureMoveType_E front_trunk;
+    VCSEC_ClosureMoveType_E rear_trunk;
+    VCSEC_ClosureMoveType_E tonneau;
+  };
+  const Case cases[] = {
+      {"close frunk", &Vehicle::close_frunk, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_CLOSE,
+       VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE},
+      {"stop frunk", &Vehicle::stop_frunk, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_STOP,
+       VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE},
+      {"open tonneau", &Vehicle::open_tonneau, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE,
+       VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_OPEN},
+      {"close tonneau", &Vehicle::close_tonneau, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE,
+       VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_CLOSE},
+      {"stop tonneau", &Vehicle::stop_tonneau, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE,
+       VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_STOP},
+  };
+
+  for (const auto &item : cases) {
+    SCOPED_TRACE(item.name);
+    mock_ble_->clear_written_data();
+    vehicle_->set_connected(false);
+    vehicle_->set_connected(true);
+    vehicle_->set_sleep_state(TeslaBLE::SleepState::AWAKE);
+    (vehicle_.get()->*item.send)(nullptr);
+    vehicle_->loop();
+    size_t length = 0;
+    auto auth_uuid = extract_request_uuid(mock_ble_->get_written_data().front(), &length);
+    ASSERT_EQ(length, auth_uuid.size());
+    const auto session = make_vcsec_session_info_with_valid_hmac(auth_uuid.data(), length);
+    vehicle_->on_rx_data(session);
+    vehicle_->loop();
+
+    const auto &frame = mock_ble_->get_written_data().back();
+    const auto request = decode_closure_request(session, frame);
+    EXPECT_EQ(request.frontTrunk, item.front_trunk);
+    EXPECT_EQ(request.rearTrunk, item.rear_trunk);
+    EXPECT_EQ(request.tonneau, item.tonneau);
+    EXPECT_EQ(request.frontDriverDoor, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE);
+    EXPECT_EQ(request.chargePort, VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_NONE);
+    vehicle_->set_connected(false);
+  }
 }

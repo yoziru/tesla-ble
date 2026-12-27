@@ -147,6 +147,41 @@ void TeslaBLE::Vehicle::send_command_result(UniversalMessage_Domain domain, cons
                                              std::move(on_phase_change)));
 }
 
+namespace {
+
+bool is_status_poll(const TeslaBLE::Command &cmd) { return cmd.name.ends_with("Poll"); }
+
+}  // namespace
+
+std::vector<TeslaBLE::Command::OperationResultCallback> TeslaBLE::Vehicle::take_queued_poll_callbacks_() {
+  std::vector<Command::OperationResultCallback> skipped;
+  if (command_queue_.empty()) {
+    return skipped;
+  }
+  std::queue<std::shared_ptr<Command>> kept;
+  while (!command_queue_.empty()) {
+    auto cmd = command_queue_.front();
+    command_queue_.pop();
+    const bool in_flight = cmd->state != CommandState::IDLE;
+    if (in_flight || !is_status_poll(*cmd)) {
+      kept.push(std::move(cmd));
+      continue;
+    }
+    LOG_DEBUG("Skipping queued poll %s so a command is not stuck behind it", cmd->name.c_str());
+    if (cmd->on_complete) {
+      skipped.push_back(std::move(cmd->on_complete));
+    }
+  }
+  command_queue_.swap(kept);
+  return skipped;
+}
+
+void TeslaBLE::Vehicle::drop_queued_polls() {
+  for (auto &callback : take_queued_poll_callbacks_()) {
+    callback(OperationResult::skipped(OperationTerminalReason::NONE));
+  }
+}
+
 void TeslaBLE::Vehicle::enqueue_command_(const std::shared_ptr<Command> &cmd) {
   if (!is_connected_) {
     LOG_DEBUG("Not connected - rejecting command: %s", cmd->name.c_str());
@@ -155,20 +190,28 @@ void TeslaBLE::Vehicle::enqueue_command_(const std::shared_ptr<Command> &cmd) {
     }
     return;
   }
+  // Collect skipped polls first, push this command, then run the callbacks.
+  // A callback that enqueues another command must land behind this one.
+  std::vector<Command::OperationResultCallback> skipped;
+  if (!is_status_poll(*cmd)) {
+    skipped = take_queued_poll_callbacks_();
+  }
 
   if (command_queue_.size() >= MAX_COMMAND_QUEUE_SIZE) {
     LOG_WARNING("Command queue full, rejecting command: %s", cmd->name.c_str());
     if (cmd->on_complete) {
       cmd->on_complete(OperationResult::failure(CommandError::build_failed("queue full")));
     }
-    return;
+  } else {
+    command_queue_.push(cmd);
+    LOG_DEBUG("Enqueued command: %s (domain: %s, wake_policy: %d)", cmd->name.c_str(), domain_to_string(cmd->domain),
+              static_cast<int>(cmd->wake_policy));
+    if (cmd->on_phase_change) {
+      cmd->on_phase_change(OperationPhase::QUEUED);
+    }
   }
-
-  command_queue_.push(cmd);
-  LOG_DEBUG("Enqueued command: %s (domain: %s, wake_policy: %d)", cmd->name.c_str(), domain_to_string(cmd->domain),
-            static_cast<int>(cmd->wake_policy));
-  if (cmd->on_phase_change) {
-    cmd->on_phase_change(OperationPhase::QUEUED);
+  for (auto &callback : skipped) {
+    callback(OperationResult::skipped(OperationTerminalReason::NONE));
   }
 }
 
@@ -1839,6 +1882,38 @@ void TeslaBLE::Vehicle::open_frunk(Command::OperationResultCallback on_complete)
   VCSEC_ClosureMoveRequest request = VCSEC_ClosureMoveRequest_init_zero;
   request.frontTrunk = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_OPEN;
   send_vcsec_closure_("Open Frunk", request, std::move(on_complete));
+}
+
+void TeslaBLE::Vehicle::close_frunk(Command::OperationResultCallback on_complete) {
+  // Same close verb CloseTrunk and CloseTonneau use. OpenFrunk in
+  // vehicle-command is MOVE and is documented as open-only.
+  VCSEC_ClosureMoveRequest request = VCSEC_ClosureMoveRequest_init_zero;
+  request.frontTrunk = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_CLOSE;
+  send_vcsec_closure_("Close Frunk", request, std::move(on_complete));
+}
+
+void TeslaBLE::Vehicle::stop_frunk(Command::OperationResultCallback on_complete) {
+  VCSEC_ClosureMoveRequest request = VCSEC_ClosureMoveRequest_init_zero;
+  request.frontTrunk = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_STOP;
+  send_vcsec_closure_("Stop Frunk", request, std::move(on_complete));
+}
+
+void TeslaBLE::Vehicle::open_tonneau(Command::OperationResultCallback on_complete) {
+  VCSEC_ClosureMoveRequest request = VCSEC_ClosureMoveRequest_init_zero;
+  request.tonneau = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_OPEN;
+  send_vcsec_closure_("Open Tonneau", request, std::move(on_complete));
+}
+
+void TeslaBLE::Vehicle::close_tonneau(Command::OperationResultCallback on_complete) {
+  VCSEC_ClosureMoveRequest request = VCSEC_ClosureMoveRequest_init_zero;
+  request.tonneau = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_CLOSE;
+  send_vcsec_closure_("Close Tonneau", request, std::move(on_complete));
+}
+
+void TeslaBLE::Vehicle::stop_tonneau(Command::OperationResultCallback on_complete) {
+  VCSEC_ClosureMoveRequest request = VCSEC_ClosureMoveRequest_init_zero;
+  request.tonneau = VCSEC_ClosureMoveType_E_CLOSURE_MOVE_TYPE_STOP;
+  send_vcsec_closure_("Stop Tonneau", request, std::move(on_complete));
 }
 
 void TeslaBLE::Vehicle::open_charge_port(Command::OperationResultCallback on_complete) {

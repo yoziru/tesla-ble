@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- `close_frunk` and `stop_frunk` send `ClosureMoveRequest.frontTrunk` with
+  `CLOSURE_MOVE_TYPE_CLOSE` and `CLOSURE_MOVE_TYPE_STOP`. Close is the same
+  verb `CloseTrunk` and `CloseTonneau` use. `open_frunk` is unchanged.
+- `open_tonneau`, `close_tonneau`, and `stop_tonneau` send
+  `ClosureMoveRequest.tonneau` with `OPEN`, `CLOSE`, and `STOP`, matching
+  vehicle-command `OpenTonneau`, `CloseTonneau`, and `StopTonneau`.
+
 ### Changed
 
 - The receive path needs about 4 KB less stack: the vehicle data reply and the
@@ -11,6 +20,11 @@
 
 ### Fixed
 
+- A user command skips status polls that have not been sent, so it is not stuck
+  behind a batch of vehicle-data reads. The request already on the wire is left
+  to finish, matching vehicle-command's one-in-flight `Send`. Skipped poll
+  callbacks run after the new command is queued, so a callback that enqueues
+  another command lands behind it.
 - Saved sessions are reused after a restart. The old age check compared the car's
   clock with Unix time, so a host with the right time rejected every session, and
   a host without it could load an out-of-date one (#154). A session is now stored

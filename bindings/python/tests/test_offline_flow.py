@@ -64,6 +64,37 @@ def test_infotainment_poll_reports_terminal_results_without_waking(outcome):
     assert not results
 
 
+def test_stop_frunk_leaves_the_frunk_where_it_is():
+    sim = tesla_ble.SimulatedVehicle(VIN)
+    ble, _, vehicle = make_vehicle()
+    status = []
+    vehicle.set_vehicle_status_callback(status.append)
+    vehicle.set_connected(True)
+    vehicle.set_awake(True)
+
+    vehicle.vcsec_poll()
+    pump(vehicle, ble, sim)
+    assert status[-1]["closures"]["front_trunk"] == "closed"
+
+    vehicle.stop_frunk()
+    pump(vehicle, ble, sim)
+    vehicle.vcsec_poll()
+    pump(vehicle, ble, sim)
+    assert status[-1]["closures"]["front_trunk"] == "closed"
+
+    vehicle.open_frunk()
+    pump(vehicle, ble, sim)
+    vehicle.vcsec_poll()
+    pump(vehicle, ble, sim)
+    assert status[-1]["closures"]["front_trunk"] == "open"
+
+    vehicle.stop_frunk()
+    pump(vehicle, ble, sim)
+    vehicle.vcsec_poll()
+    pump(vehicle, ble, sim)
+    assert status[-1]["closures"]["front_trunk"] == "open"
+
+
 def test_unlatch_driver_door_updates_vcsec_and_closures_state():
     sim = tesla_ble.SimulatedVehicle(VIN)
     sim.set_door_open("driver_front", False)

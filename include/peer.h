@@ -100,6 +100,20 @@ class Peer {
   int force_update_session(Signatures_SessionInfo *session_info);
 
   /**
+   * @brief Describe the live session, with clock_time brought up to date, so it can be stored
+   */
+  void export_session_info(Signatures_SessionInfo *session_info) const;
+
+  /**
+   * @brief Resume a stored session
+   *
+   * @param session_info Session info as written by export_session_info
+   * @param age_seconds Host time passed since it was exported
+   * @return Error code (0 on success)
+   */
+  int restore_session(Signatures_SessionInfo *session_info, uint32_t age_seconds);
+
+  /**
    * @brief Set the session validity state
    *
    * Used for testing and to invalidate sessions on errors.

@@ -21,6 +21,7 @@
 #include "mocks/mock_adapters.h"
 #include "test_constants.h"
 #include "test_command_helpers.h"
+#include "test_stored_session.h"
 
 #include <car_server.pb.h>
 #include <pb_encode.h>
@@ -84,7 +85,7 @@ void preload_session(const std::shared_ptr<MockStorageAdapter> &storage, const c
   pb_byte_t blob[256];
   size_t blob_length = sizeof(blob);
   if (TeslaBLE::pb_encode_fields(blob, &blob_length, Signatures_SessionInfo_fields, &info) == TeslaBLE_Status_E_OK) {
-    storage->set_data(key, std::vector<uint8_t>(blob, blob + blob_length));
+    storage->set_data(key, make_stored_session(blob, blob_length));
   }
 }
 

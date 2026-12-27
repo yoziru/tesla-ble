@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- The receive path needs about 4 KB less stack: the vehicle data reply and the
+  received messages are held on the heap, a reply is decrypted in place, and the
+  1 KB log buffer is only reserved when no log callback is set.
+  `MessageProcessor::MessageHandler` now takes a non-const reference.
+
 ### Fixed
 
 - `ERROR_TIME_EXPIRED` refreshes that domain's session clock and signs the
@@ -31,6 +38,12 @@
   unset, matching `protocol.GetError`.
 - Warning and error lines for these faults include the VIN's last six
   characters, so two cars in one process can be told apart.
+- Saved sessions are reused after a restart. The old age check compared the car's
+  clock with Unix time, so a host with the right time rejected every session, and
+  a host without it could load an out-of-date one (#154). A session is now stored
+  with the host's save time, and is reused for up to an hour when the host clock
+  is set. Sessions saved by earlier releases are renewed once.
+- A session is dropped when the car no longer knows the key.
 
 ## 6.7.0
 

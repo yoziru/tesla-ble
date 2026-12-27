@@ -1,0 +1,10 @@
+#!/bin/sh
+# Builds the library and runs the C++ test suite.
+set -eu
+
+cd "$(dirname "$0")/.."
+jobs=$(getconf _NPROCESSORS_ONLN)
+
+cmake -S . -B build -DCMAKE_MESSAGE_LOG_LEVEL=ERROR
+cmake --build build -j "$jobs"
+ctest --test-dir build -j "$jobs" --output-on-failure

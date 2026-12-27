@@ -1419,7 +1419,7 @@ void TeslaBLE::Vehicle::persist_session_(UniversalMessage_Domain domain) {
   Signatures_SessionInfo session_info = Signatures_SessionInfo_init_default;
   peer->export_session_info(&session_info);
   // Saving counters ahead of use avoids a flash write for every command; the vehicle accepts gaps
-  session_info.counter += STORED_COUNTER_RESERVE;
+  session_info.counter += std::min(STORED_COUNTER_RESERVE, UINT32_MAX - session_info.counter);
 
   std::array<pb_byte_t, STORED_SESSION_HEADER_SIZE + Signatures_SessionInfo_size> blob{};
   blob[0] = STORED_SESSION_VERSION;
@@ -1434,9 +1434,13 @@ void TeslaBLE::Vehicle::persist_session_(UniversalMessage_Domain domain) {
     return;
   }
 
-  stored_counter_[session_index(domain)] = session_info.counter;
-  storage_adapter_->save(get_session_key_(domain),
-                         std::vector<uint8_t>(blob.begin(), blob.begin() + STORED_SESSION_HEADER_SIZE + length));
+  // A failed save keeps the old mark, so the next command tries again
+  if (storage_adapter_->save(get_session_key_(domain),
+                             std::vector<uint8_t>(blob.begin(), blob.begin() + STORED_SESSION_HEADER_SIZE + length))) {
+    stored_counter_[session_index(domain)] = session_info.counter;
+  } else {
+    LOG_WARNING("Failed to save session for %s", domain_to_string(domain));
+  }
 }
 
 uint32_t Vehicle::unix_time() {

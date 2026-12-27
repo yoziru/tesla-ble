@@ -739,6 +739,18 @@ TEST_F(StoredSessionTest, StoredCounterStaysAheadWithoutASaveForEveryCommand) {
   EXPECT_LE(saves, 3);
 }
 
+TEST_F(StoredSessionTest, FailedSaveIsTriedAgainOnTheNextCommand) {
+  mock_storage_->fail_saves = true;
+  for (int i = 0; i < 105; i++) {
+    send(*vehicle_);
+    ASSERT_NO_FATAL_FAILURE(answer(*vehicle_));
+  }
+
+  mock_storage_->fail_saves = false;
+  const auto command = parse(send(*vehicle_));
+  EXPECT_GE(stored_session().counter, command.sub_sigData.signature_data.sig_type.AES_GCM_Personalized_data.counter);
+}
+
 TEST_F(StoredSessionTest, UndatableOrOldSessionsAreNotResumed) {
   const auto blob = mock_storage_->get_storage().at("session_vcsec");
   const std::vector<uint8_t> session_info(blob.begin() + 5, blob.end());
